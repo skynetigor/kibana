@@ -75,6 +75,7 @@ import {
   bulkScheduleRunTasksOrMarkFailed,
   scheduleRunTaskOrMarkFailed,
 } from './lib/schedule_workflow_run_task';
+import { openWorkflowTrace, runInWorkflowTrace, workflowTraceparent } from './lib/workflow_trace';
 import {
   failExecutionMissingIdentity,
   markScheduledExecutionFailedAfterTaskError,
@@ -602,20 +603,22 @@ export class WorkflowsExecutionEnginePlugin implements Plugin<
               }
 
               try {
-                const runResult = await runWorkflow({
-                  workflowExecutionRepository,
-                  stepExecutionRepository,
-                  workflowRunId,
-                  spaceId,
-                  signal: taskAbortController.signal,
-                  config,
-                  logger,
-                  fakeRequest,
-                  dependencies,
-                  workflowsExecutionEngine,
-                  meteringService: this.meteringService,
-                  internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
-                });
+                const runResult = await runInWorkflowTrace(workflowRunId, () =>
+                  runWorkflow({
+                    workflowExecutionRepository,
+                    stepExecutionRepository,
+                    workflowRunId,
+                    spaceId,
+                    signal: taskAbortController.signal,
+                    config,
+                    logger,
+                    fakeRequest,
+                    dependencies,
+                    workflowsExecutionEngine,
+                    meteringService: this.meteringService,
+                    internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
+                  })
+                );
 
                 // Prefer cancelled when TM aborted the claim so a later stamp does not
                 // overwrite cancel's semantic outcome (shared last-write-wins buffer).
@@ -903,20 +906,22 @@ export class WorkflowsExecutionEnginePlugin implements Plugin<
               }
 
               try {
-                const { retryAt } = await resumeWorkflow({
-                  workflowExecutionRepository,
-                  stepExecutionRepository,
-                  workflowRunId,
-                  spaceId,
-                  signal: taskAbortController.signal,
-                  config,
-                  logger,
-                  fakeRequest,
-                  dependencies,
-                  workflowsExecutionEngine,
-                  meteringService: this.meteringService,
-                  internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
-                });
+                const { retryAt } = await runInWorkflowTrace(workflowRunId, () =>
+                  resumeWorkflow({
+                    workflowExecutionRepository,
+                    stepExecutionRepository,
+                    workflowRunId,
+                    spaceId,
+                    signal: taskAbortController.signal,
+                    config,
+                    logger,
+                    fakeRequest,
+                    dependencies,
+                    workflowsExecutionEngine,
+                    meteringService: this.meteringService,
+                    internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
+                  })
+                );
 
                 if (retryAt) return { runAt: retryAt, state: {} };
 
@@ -1290,6 +1295,7 @@ export class WorkflowsExecutionEnginePlugin implements Plugin<
                   }
                 );
                 workflowExecutionId = workflowExecution.id;
+                openWorkflowTrace(workflowExecution);
 
                 if (workflowExecution.status === ExecutionStatus.FAILED) {
                   stampWorkflowTaskRunEventFields(setCustomTaskRunEventFields, {
@@ -1347,20 +1353,22 @@ export class WorkflowsExecutionEnginePlugin implements Plugin<
                 // runWorkflow throws after create, terminalize the still-non-terminal doc so a
                 // pending cannot hold a concurrency slot until a later tick reaps it.
                 try {
-                  await runWorkflow({
-                    workflowRunId: workflowExecution.id,
-                    spaceId: workflowExecution.spaceId,
-                    signal: taskAbortController.signal,
-                    logger,
-                    config,
-                    fakeRequest,
-                    dependencies,
-                    workflowsExecutionEngine,
-                    meteringService: this.meteringService,
-                    internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
-                    workflowExecutionRepository,
-                    stepExecutionRepository,
-                  });
+                  await runInWorkflowTrace(workflowExecution.id, () =>
+                    runWorkflow({
+                      workflowRunId: workflowExecution.id,
+                      spaceId: workflowExecution.spaceId,
+                      signal: taskAbortController.signal,
+                      logger,
+                      config,
+                      fakeRequest,
+                      dependencies,
+                      workflowsExecutionEngine,
+                      meteringService: this.meteringService,
+                      internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
+                      workflowExecutionRepository,
+                      stepExecutionRepository,
+                    })
+                  );
                 } catch (error) {
                   await markScheduledExecutionFailedAfterTaskError({
                     workflowExecutionRepository,
@@ -1725,6 +1733,9 @@ export class WorkflowsExecutionEnginePlugin implements Plugin<
         scope,
         enabled: true,
         priority,
+        ...(workflowExecution.id && workflowTraceparent(workflowExecution.id)
+          ? { traceparent: workflowTraceparent(workflowExecution.id) }
+          : {}),
       };
     };
 
@@ -1788,6 +1799,7 @@ export class WorkflowsExecutionEnginePlugin implements Plugin<
           return canProceed ? 'proceed' : 'blocked';
         }
       );
+      openWorkflowTrace(workflowExecution);
 
       if (followUp === 'stop' || workflowExecution.status === ExecutionStatus.FAILED) {
         return {
@@ -1827,20 +1839,22 @@ export class WorkflowsExecutionEnginePlugin implements Plugin<
         }
         const [, , workflowsExecutionEngine] = await this.coreSetup.getStartServices();
 
-        await runWorkflow({
-          workflowExecutionRepository,
-          stepExecutionRepository,
-          workflowRunId: workflowExecution.id,
-          spaceId: workflowExecution.spaceId,
-          signal: new AbortController().signal, // TODO: We need to think how to pass this properly from outer task
-          logger: this.logger,
-          config: this.config,
-          fakeRequest: request,
-          dependencies,
-          workflowsExecutionEngine,
-          meteringService: this.meteringService,
-          internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
-        });
+        await runInWorkflowTrace(workflowExecution.id, () =>
+          runWorkflow({
+            workflowExecutionRepository,
+            stepExecutionRepository,
+            workflowRunId: workflowExecution.id,
+            spaceId: workflowExecution.spaceId,
+            signal: new AbortController().signal, // TODO: We need to think how to pass this properly from outer task
+            logger: this.logger,
+            config: this.config,
+            fakeRequest: request,
+            dependencies,
+            workflowsExecutionEngine,
+            meteringService: this.meteringService,
+            internalResumeWorkflowExecution: this.internalResumeWorkflowExecutionHandler,
+          })
+        );
       } else {
         // Schedule a task: either we're not in a task, or this is a child execution (must not run inline)
         const taskInstance = { ...createTaskInstance(workflowExecution, ['workflows']), runAs };
@@ -1880,6 +1894,7 @@ export class WorkflowsExecutionEnginePlugin implements Plugin<
           return canProceed ? 'proceed' : 'blocked';
         }
       );
+      openWorkflowTrace(workflowExecution);
 
       if (followUp === 'stop' || workflowExecution.status === ExecutionStatus.FAILED) {
         return {
@@ -2049,6 +2064,7 @@ export class WorkflowsExecutionEnginePlugin implements Plugin<
                 workflowExecutionRepository
               );
               succeeded.push(p);
+              openWorkflowTrace(p.workflowExecution);
               await publishFinishedWorkflowExecution(p.workflowExecution);
             } catch (error) {
               results[p.idx] = {
@@ -2132,6 +2148,7 @@ export class WorkflowsExecutionEnginePlugin implements Plugin<
                     passingIdx.add(item.idx);
                   }
                   succeeded.push(item);
+                  openWorkflowTrace(item.workflowExecution);
                   decided = true;
                   return proceed;
                 }

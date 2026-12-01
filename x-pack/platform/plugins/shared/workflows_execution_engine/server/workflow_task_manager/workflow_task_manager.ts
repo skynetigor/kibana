@@ -6,6 +6,7 @@
  */
 
 import { v4 } from 'uuid';
+import { workflowTraceparent } from '../lib/workflow_trace';
 import { type KibanaRequest, SavedObjectsErrorHelpers } from '@kbn/core/server';
 import {
   type ConcreteTaskInstance,
@@ -26,6 +27,11 @@ import {
   type WorkflowTaskRunAs,
 } from '../service_account_execution';
 import { generateExecutionTaskScope } from '../utils';
+
+function workflowTraceFields(executionId: string | undefined): { traceparent?: string } {
+  const traceparent = workflowTraceparent(executionId);
+  return traceparent ? { traceparent } : {};
+}
 
 export { getWorkflowRunTaskId } from './get_workflow_run_task_id';
 
@@ -152,6 +158,7 @@ export class WorkflowTaskManager {
         state: {},
         runAt: resumeAt,
         scope: generateExecutionTaskScope(workflowExecution as EsWorkflowExecution),
+        ...workflowTraceFields(workflowExecution.id),
         ...runAsFields(fakeRequest),
       },
       cloneApiKeyOptions(fakeRequest)
@@ -184,6 +191,7 @@ export class WorkflowTaskManager {
         state: {},
         runAt: resumeAt,
         scope: generateExecutionTaskScope(workflowExecution as EsWorkflowExecution),
+        ...workflowTraceFields(workflowExecution.id),
         ...runAsFields(fakeRequest),
       },
       cloneApiKeyOptions(fakeRequest)
@@ -239,6 +247,7 @@ export class WorkflowTaskManager {
         scope: generateExecutionTaskScope(workflowExecution),
         enabled: true,
         priority,
+        ...workflowTraceFields(workflowExecution.id),
         ...runAsFields(request, runAs),
       },
       runAs ? undefined : cloneApiKeyOptions(request)
@@ -326,6 +335,7 @@ export class WorkflowTaskManager {
         state: {},
         scope: [`workflow:execution:${executionId}`],
         priority,
+        ...workflowTraceFields(executionId),
         ...runAsFields(fakeRequest, runAs),
       },
       runAs
@@ -523,6 +533,7 @@ export class WorkflowTaskManager {
         state: {},
         runAt: params.runAt ?? new Date(Date.now() + 1000),
         scope: [`workflow:execution:${params.executionId}`],
+        ...workflowTraceFields(params.executionId),
         ...runAsFields(params.fakeRequest, params.runAs),
       },
       params.runAs ? undefined : cloneApiKeyOptions(params.fakeRequest)

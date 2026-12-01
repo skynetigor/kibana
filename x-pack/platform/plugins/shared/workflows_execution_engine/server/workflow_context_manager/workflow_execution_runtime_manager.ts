@@ -32,6 +32,7 @@ import type { WorkflowExecutionState } from './workflow_execution_state';
 import type { ScopeData } from './workflow_scope_stack';
 import { WorkflowScopeStack } from './workflow_scope_stack';
 import type { WorkflowExecutionTelemetryClient } from '../lib/telemetry/workflow_execution_telemetry_client';
+import { markWorkflowStarted } from '../lib/workflow_trace';
 import type { IWorkflowEventLogger } from '../workflow_event_logger';
 
 interface WorkflowExecutionRuntimeManagerInit {
@@ -287,6 +288,7 @@ export class WorkflowExecutionRuntimeManager {
   }
 
   public async start(): Promise<void> {
+    markWorkflowStarted(this.workflowExecution.id);
     this.workflowLogger?.logInfo('Starting workflow execution with APM tracing', {
       workflow: { execution_id: this.workflowExecution.id },
     });

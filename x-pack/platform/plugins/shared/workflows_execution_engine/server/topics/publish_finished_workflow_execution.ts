@@ -11,6 +11,7 @@ import type {
   WorkflowExecutionFinishedData,
   WorkflowExecutionFinishedStatus,
 } from '@kbn/workflows-topics';
+import { endWorkflowTrace } from '../lib/workflow_trace';
 import { publishWorkflowExecutionFinished } from './publish_workflow_execution_finished';
 
 /**
@@ -31,6 +32,10 @@ export const publishFinishedWorkflowExecution = async (
   if (!data) {
     return;
   }
+  endWorkflowTrace(
+    data.executionId,
+    data.status === 'completed' ? 'success' : data.status === 'skipped' ? 'unknown' : 'failure'
+  );
   await publishWorkflowExecutionFinished(data);
 };
 

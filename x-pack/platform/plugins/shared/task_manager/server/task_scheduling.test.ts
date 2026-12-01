@@ -124,6 +124,21 @@ describe('TaskScheduling', () => {
     );
   });
 
+  test('keeps a caller-supplied traceparent', async () => {
+    const taskScheduling = new TaskScheduling(taskSchedulingOpts);
+    const task = {
+      taskType: 'foo',
+      params: {},
+      state: {},
+      traceparent: '00-workflow-trace',
+    };
+    await taskScheduling.schedule(task);
+    expect(mockTaskStore.schedule).toHaveBeenCalledWith(
+      expect.objectContaining({ traceparent: '00-workflow-trace' }),
+      undefined
+    );
+  });
+
   test('should call task store with request if provided', async () => {
     const taskScheduling = new TaskScheduling(taskSchedulingOpts);
     const task = {

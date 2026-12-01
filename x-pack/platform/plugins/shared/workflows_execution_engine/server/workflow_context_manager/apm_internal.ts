@@ -14,7 +14,10 @@ import { INVALID_SPANID, INVALID_TRACEID, trace } from '@opentelemetry/api';
 import type agent from 'elastic-apm-node';
 
 type ApmAgentInternals = typeof agent & {
-  setCurrentTransaction: (transaction: agent.Transaction) => void;
+  setCurrentTransaction?: (transaction: agent.Transaction) => void;
+  _instrumentation?: {
+    supersedeWithTransRunContext?: (transaction: agent.Transaction) => void;
+  };
 };
 
 type TransactionInternals = agent.Transaction & {
@@ -81,10 +84,15 @@ export function getActiveOtelSpanId(): string | undefined {
 
 /**
  * The agent exposes `currentTransaction` as a read property, but no public
- * setter. We rely on the private `setCurrentTransaction` to swap the active
- * transaction when an alerting-triggered workflow opens its own dedicated
- * transaction.
+ * setter. Older agents had a private `setCurrentTransaction`. The agent bundled
+ * with Kibana (4.x) only has `instrumentation.supersedeWithTransRunContext`,
+ * which enters that transaction on the current async context.
  */
 export function setCurrentTransaction(apm: typeof agent, transaction: agent.Transaction): void {
-  (apm as ApmAgentInternals).setCurrentTransaction(transaction);
+  const internals = apm as ApmAgentInternals;
+  if (typeof internals.setCurrentTransaction === 'function') {
+    internals.setCurrentTransaction(transaction);
+    return;
+  }
+  internals._instrumentation?.supersedeWithTransRunContext?.(transaction);
 }

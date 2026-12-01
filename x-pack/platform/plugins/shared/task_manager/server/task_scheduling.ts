@@ -41,6 +41,21 @@ import {
   type ClaimNudgeSource,
 } from './otel/claim_nudge_telemetry';
 
+/**
+ * A caller-supplied traceparent wins, so a workflow execution can parent every
+ * task it schedules. Otherwise keep the ambient transaction, except HTTP
+ * requests, which must not become the parent of background work.
+ */
+function traceparentForNewTask(explicit: string | undefined): string {
+  if (explicit) {
+    return explicit;
+  }
+  if (agent.currentTransaction && agent.currentTransaction.type !== 'request') {
+    return agent.currentTraceparent || '';
+  }
+  return '';
+}
+
 const scheduleOptionsToStoreApiKeyOptions = (
   options?: ScheduleOptions
 ): ApiKeyOptions | undefined => {
@@ -198,16 +213,14 @@ export class TaskScheduling {
     taskInstance: TaskInstanceWithDeprecatedFields,
     options?: ScheduleOptions
   ): Promise<ConcreteTaskInstance> {
+    const explicitTraceparent = taskInstance.traceparent;
     const { runAs, ...taskInstanceWithoutRunAs } = taskInstance;
     const { taskInstance: modifiedTask } = await this.middleware.beforeSave({
       ...omit(options, 'apiKey', 'request'),
       taskInstance: ensureDeprecatedFieldsAreCorrected(taskInstanceWithoutRunAs, this.logger),
     });
 
-    const traceparent =
-      agent.currentTransaction && agent.currentTransaction.type !== 'request'
-        ? agent.currentTraceparent
-        : '';
+    const traceparent = traceparentForNewTask(explicitTraceparent);
 
     return await this.store.schedule(
       {
@@ -230,10 +243,7 @@ export class TaskScheduling {
     taskInstances: TaskInstanceWithDeprecatedFields[],
     options?: ScheduleOptions
   ): Promise<ConcreteTaskInstance[]> {
-    const traceparent =
-      agent.currentTransaction && agent.currentTransaction.type !== 'request'
-        ? agent.currentTraceparent
-        : '';
+    const ambientTraceparent = traceparentForNewTask(undefined);
     const modifiedTasks = await Promise.all(
       taskInstances.map(async ({ runAs, ...taskInstance }, i, arr) => {
         const { taskInstance: middlewareTask } = await this.middleware.beforeSave({
@@ -253,7 +263,7 @@ export class TaskScheduling {
         }
         return {
           ...modifiedTask,
-          traceparent: traceparent || '',
+          traceparent: taskInstance.traceparent || ambientTraceparent || '',
           enabled,
           ...scheduling,
         };
