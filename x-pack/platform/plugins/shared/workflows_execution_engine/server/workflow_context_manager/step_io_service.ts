@@ -9,11 +9,14 @@ import type { Logger } from '@kbn/core/server';
 import type { JsonValue } from '@kbn/utility-types';
 import { executionIoId } from '@kbn/workflows/server';
 import { StepIoCache } from './step_io_cache';
+import { StepIoMetricsCollector, type StepIoMetricsReport } from './step_io_metrics_collector';
 import type { OutputSizeStats } from '../lib/telemetry/events/workflows_execution/types';
 import type { ExecutionsIoClient } from '../repositories/data_access_layer/implementations/executions_io/executions_io_data_client';
 import type { EsExecutionIo } from '../repositories/data_access_layer/implementations/executions_io/types';
 import type { BulkItemResponse } from '../repositories/data_access_layer/types';
 import { safeOutputSize } from '../step/errors';
+
+export type { StepIoMetricsReport } from './step_io_metrics_collector';
 
 export type StepIoBatchValue = JsonValue | null | undefined;
 
@@ -68,6 +71,8 @@ export interface StepIoWriter extends StepIoReader {
  */
 export interface StepIoLifecycle {
   getOutputSizeStats(): OutputSizeStats;
+  /** Stops sampling, logs the profiling report, and returns it. */
+  finishMetrics(): StepIoMetricsReport;
   /** Writes every queued payload to the executions IO stream. Throws when a create fails. */
   flush(): Promise<void>;
 }
@@ -97,6 +102,7 @@ export const composeStepIoCacheKey = (
 export class StepIoService implements StepIoWriter, StepIoLifecycle {
   private readonly ioClient: ExecutionsIoClient;
   private readonly cache: StepIoCache;
+  private readonly metrics: StepIoMetricsCollector;
   /** Payloads waiting for the executions IO stream. The step record is flushed separately. */
   private pendingIo = new Map<string, EsExecutionIo>();
   /** Batch currently in `bulkCreate`. Kept for reads until the create settles. */
@@ -117,8 +123,9 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
     this.ioClient = ioClient;
     this.maxBytes = maxBytes;
     this.maxEntryBytes = maxEntryBytes;
-    this.logger = logger;
+    this.logger = logger.get('step_io');
     this.cache = new StepIoCache(maxBytes, logger);
+    this.metrics = new StepIoMetricsCollector(this.cache);
   }
 
   /**
@@ -137,13 +144,16 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
     const missing: StepIoRef[] = [];
     // Live before cache so an unflushed write wins over a stamped LRU entry.
     for (const { executionId, contextId, type } of uniqueRefs) {
+      this.metrics.recordRead();
       const ioId = executionIoId(type, executionId);
       const live = this.liveIo(ioId);
       if (live !== undefined) {
+        this.metrics.recordLiveHit();
         result.set(ioId, live.value);
       } else {
         const cached = this.cache.get(composeStepIoCacheKey(type, contextId));
         if (cached !== undefined && cached.executionId === executionId) {
+          this.metrics.recordCacheHit();
           result.set(ioId, cached.value);
         } else {
           missing.push({ executionId, contextId, type });
@@ -258,6 +268,7 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
   }
 
   public write({ executionId, contextId, type, value, sizeBytes }: StepIoWriteArgs): EsExecutionIo {
+    this.metrics.recordWrite();
     const measuredBytes =
       sizeBytes !== undefined && Number.isFinite(sizeBytes) && sizeBytes >= 0
         ? sizeBytes
@@ -316,6 +327,13 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
     };
   }
 
+  /** Stops cache sampling, logs the profiling report, and returns it. */
+  public finishMetrics(): StepIoMetricsReport {
+    const report = this.metrics.finish();
+    this.logger.info('Step IO metrics', report);
+    return report;
+  }
+
   /** Resident LRU entries (used by memory gauges). */
   public getResidentOutputStats(): {
     cacheEntries: number;
@@ -341,6 +359,7 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
 
   /** Reads stored payloads from the executions IO client. */
   private async fetchStoredValues(ids: string[]): Promise<Array<EsExecutionIo>> {
+    this.metrics.recordEsFetches(ids.length);
     const resp = await this.ioClient.getByIds(ids);
     const items = resp.items;
     const found = new Map<string, EsExecutionIo>();

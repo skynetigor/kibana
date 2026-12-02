@@ -258,6 +258,32 @@ describe('StepIoService', () => {
     });
   });
 
+  describe('finishMetrics', () => {
+    it('counts writes, cache hits, and ES fetches', async () => {
+      const { service, ioClient } = buildHarness();
+      writeOutput(service, 'cached', { v: 1 }, 8);
+      writeOutput(service, 'miss', { v: 2 }, 8);
+      await service.flush();
+      // Evict nothing; re-read cached from the LRU, then force an ES miss path.
+      expect(
+        (await readOutputs(service, ['cached'])).get(executionIoId('output', 'cached'))
+      ).toEqual({ v: 1 });
+      expect(ioClient.getByIds).not.toHaveBeenCalled();
+
+      ioClient.getByIds.mockResolvedValue(ioGetResponse([storedIo('output', 'other', { v: 3 })]));
+      expect((await readOutputs(service, ['other'])).get(executionIoId('output', 'other'))).toEqual(
+        { v: 3 }
+      );
+
+      const report = service.finishMetrics();
+      expect(report.writes).toBe(2);
+      expect(report.reads).toBe(2);
+      expect(report.liveHits).toBe(0);
+      expect(report.cacheHits).toBe(1);
+      expect(report.esFetches).toBe(1);
+    });
+  });
+
   describe('accessibility-keyed cache', () => {
     it('overwrites the same contextId when a newer execution writes', async () => {
       const { service, stepExecutionRepository } = buildHarness();

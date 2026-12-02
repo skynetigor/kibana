@@ -71,6 +71,19 @@ function createPassthroughStepIoService(): StepIoService {
       for (const bytes of sizes.values()) totalBytes += bytes;
       return { totalBytes, stepCount: sizes.size };
     }),
+    finishMetrics: jest.fn().mockReturnValue({
+      writes: 0,
+      reads: 0,
+      liveHits: 0,
+      cacheHits: 0,
+      esFetches: 0,
+      cache: {
+        samples: [],
+        peakBytes: 0,
+        peakEntries: 0,
+        peak: { bytes: 0, kilobytes: 0, megabytes: 0, entries: 0 },
+      },
+    }),
   } as unknown as StepIoService;
 }
 

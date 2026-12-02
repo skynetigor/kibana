@@ -211,6 +211,21 @@ const createBroaderSurfaceContainer = () => {
     ),
     write: jest.fn(),
     getOutputSizeStats: jest.fn(() => ({ totalBytes: 0, stepCount: 0 })),
+    finishMetrics: jest
+      .fn()
+      .mockReturnValue({
+        writes: 0,
+        reads: 0,
+        liveHits: 0,
+      cacheHits: 0,
+        esFetches: 0,
+        cache: {
+          samples: [],
+          peakBytes: 0,
+          peakEntries: 0,
+          peak: { bytes: 0, kilobytes: 0, megabytes: 0, entries: 0 },
+        },
+      }),
   } as unknown as StepIoService;
 
   const contextManager = new WorkflowContextManager({
