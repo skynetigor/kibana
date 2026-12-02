@@ -281,6 +281,8 @@ describe('StepIoService', () => {
       expect(report.liveHits).toBe(0);
       expect(report.cacheHits).toBe(1);
       expect(report.esFetches).toBe(1);
+      expect(report.esFetchCalls).toBe(1);
+      expect(report.esFetchAverageMs).toBeGreaterThanOrEqual(0);
     });
   });
 

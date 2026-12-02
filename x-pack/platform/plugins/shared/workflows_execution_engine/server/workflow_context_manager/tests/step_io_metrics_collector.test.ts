@@ -28,7 +28,8 @@ describe('StepIoMetricsCollector', () => {
     collector.recordRead();
     collector.recordLiveHit();
     collector.recordCacheHit();
-    collector.recordEsFetches(3);
+    collector.recordEsFetch(2, 10);
+    collector.recordEsFetch(1, 30);
 
     cache.totalBytes = 2048;
     cache.size = 2;
@@ -41,6 +42,8 @@ describe('StepIoMetricsCollector', () => {
     expect(report.liveHits).toBe(1);
     expect(report.cacheHits).toBe(1);
     expect(report.esFetches).toBe(3);
+    expect(report.esFetchCalls).toBe(2);
+    expect(report.esFetchAverageMs).toBe(20);
     expect(report.cache.peakBytes).toBe(2048);
     expect(report.cache.peakEntries).toBe(2);
     expect(report.cache.peak).toEqual({

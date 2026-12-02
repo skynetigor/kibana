@@ -359,8 +359,9 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
 
   /** Reads stored payloads from the executions IO client. */
   private async fetchStoredValues(ids: string[]): Promise<Array<EsExecutionIo>> {
-    this.metrics.recordEsFetches(ids.length);
+    const started = performance.now();
     const resp = await this.ioClient.getByIds(ids);
+    this.metrics.recordEsFetch(ids.length, performance.now() - started);
     const items = resp.items;
     const found = new Map<string, EsExecutionIo>();
     for (const item of items) {

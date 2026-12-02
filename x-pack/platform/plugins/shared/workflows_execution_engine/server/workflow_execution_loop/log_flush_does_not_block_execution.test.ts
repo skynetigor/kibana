@@ -81,6 +81,8 @@ describe('workflow execution log flush', () => {
             liveHits: 0,
       cacheHits: 0,
             esFetches: 0,
+            esFetchCalls: 0,
+            esFetchAverageMs: 0,
             cache: {
               samples: [],
               peakBytes: 0,

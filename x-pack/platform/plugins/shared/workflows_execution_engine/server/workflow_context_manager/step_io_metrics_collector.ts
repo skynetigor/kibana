@@ -28,7 +28,12 @@ export interface StepIoMetricsReport {
   liveHits: number;
   /** Satisfied from the LRU after the write left pending/inFlight. */
   cacheHits: number;
+  /** Count of IO document ids requested from Elasticsearch while rehydrating. */
   esFetches: number;
+  /** Count of `getByIds` round trips used for rehydration. */
+  esFetchCalls: number;
+  /** Mean wall time of those `getByIds` calls in milliseconds; `0` when none ran. */
+  esFetchAverageMs: number;
   cache: {
     samples: StepIoCacheSample[];
     peakBytes: number;
@@ -52,6 +57,8 @@ export class StepIoMetricsCollector {
   private liveHits = 0;
   private cacheHits = 0;
   private esFetches = 0;
+  private esFetchCalls = 0;
+  private esFetchTotalMs = 0;
   private readonly samples: StepIoCacheSample[] = [];
   private readonly startedAt = Date.now();
   private interval: ReturnType<typeof setInterval> | undefined;
@@ -81,9 +88,17 @@ export class StepIoMetricsCollector {
     this.cacheHits += 1;
   }
 
-  public recordEsFetches(count: number): void {
-    if (count > 0) {
-      this.esFetches += count;
+  /**
+   * Records one rehydration `getByIds` call: how many ids were requested and
+   * how long the round trip took.
+   */
+  public recordEsFetch(idCount: number, durationMs: number): void {
+    this.esFetchCalls += 1;
+    if (idCount > 0) {
+      this.esFetches += idCount;
+    }
+    if (Number.isFinite(durationMs) && durationMs > 0) {
+      this.esFetchTotalMs += durationMs;
     }
   }
 
@@ -129,6 +144,8 @@ export class StepIoMetricsCollector {
       liveHits: this.liveHits,
       cacheHits: this.cacheHits,
       esFetches: this.esFetches,
+      esFetchCalls: this.esFetchCalls,
+      esFetchAverageMs: this.esFetchCalls > 0 ? this.esFetchTotalMs / this.esFetchCalls : 0,
       cache: {
         samples: [...this.samples],
         peakBytes,
