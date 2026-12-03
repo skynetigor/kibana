@@ -23,15 +23,12 @@ import type {
 } from '../common/experimental_steps_config';
 import { resolveExperimentalStepsConfig } from '../common/experimental_steps_config';
 
-export class WorkflowsExtensionsPublicPlugin
-  implements
-    Plugin<
-      WorkflowsExtensionsPublicPluginSetup,
-      WorkflowsExtensionsPublicPluginStart,
-      WorkflowsExtensionsPublicPluginSetupDeps,
-      WorkflowsExtensionsPublicPluginStartDeps
-    >
-{
+export class WorkflowsExtensionsPublicPlugin implements Plugin<
+  WorkflowsExtensionsPublicPluginSetup,
+  WorkflowsExtensionsPublicPluginStart,
+  WorkflowsExtensionsPublicPluginSetupDeps,
+  WorkflowsExtensionsPublicPluginStartDeps
+> {
   private readonly stepRegistry: PublicStepRegistry;
   private readonly triggerRegistry: PublicTriggerRegistry;
   private readonly config: WorkflowsExtensionsConfig;
@@ -56,6 +53,7 @@ export class WorkflowsExtensionsPublicPlugin
 
     return {
       registerStepDefinition: (definition) => this.stepRegistry.register(definition),
+      registerStepDefinitions: (loader) => this.stepRegistry.registerMany(loader),
       registerTriggerDefinition: (definition) => this.triggerRegistry.register(definition),
     };
   }

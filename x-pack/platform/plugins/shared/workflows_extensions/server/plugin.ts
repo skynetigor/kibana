@@ -39,15 +39,12 @@ import type {
   WorkflowsExtensionsServerPluginStartDeps,
 } from './types';
 
-export class WorkflowsExtensionsServerPlugin
-  implements
-    Plugin<
-      WorkflowsExtensionsServerPluginSetup,
-      WorkflowsExtensionsServerPluginStart,
-      WorkflowsExtensionsServerPluginSetupDeps,
-      WorkflowsExtensionsServerPluginStartDeps
-    >
-{
+export class WorkflowsExtensionsServerPlugin implements Plugin<
+  WorkflowsExtensionsServerPluginSetup,
+  WorkflowsExtensionsServerPluginStart,
+  WorkflowsExtensionsServerPluginSetupDeps,
+  WorkflowsExtensionsServerPluginStartDeps
+> {
   private readonly logger: Logger;
   private readonly config: WorkflowsExtensionsConfig;
   private readonly experimentalStepsConfig: WorkflowsExtensionsExperimentalStepsConfig;

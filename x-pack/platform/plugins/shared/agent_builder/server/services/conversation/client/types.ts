@@ -10,6 +10,7 @@ import type {
   ToolCallWithResult,
   ConversationRoundStepMixin,
   ReasoningStep,
+  ModelReasoningStep,
   CompactionStep,
   SubstitutionStep,
   InjectedContextStep,
@@ -83,8 +84,6 @@ export type ConversationUpdatableFields = Pick<Conversation, 'id'> &
       | 'attachments'
       | 'state'
       | 'status'
-      | 'read'
-      | 'pinned'
       | 'workspace_id'
       | 'access_control'
       | 'feedback'
@@ -97,7 +96,7 @@ export type ConversationUpdatableFields = Pick<Conversation, 'id'> &
 
 export type ConversationUpdateRequest = Pick<
   ConversationUpdatableFields,
-  'id' | 'title' | 'attachments' | 'read' | 'metadata' | 'template_id' | 'template_version'
+  'id' | 'title' | 'attachments' | 'metadata' | 'template_id' | 'template_version'
 >;
 
 export interface GetEventsOptions {
@@ -133,7 +132,12 @@ export interface AppendEventsRequest {
   activeExecution?: ActiveExecutionUpdate;
   /** Drops this background execution from the pending list in the same write; refused once it is gone. */
   consumeBackgroundExecution?: string;
+  /** How the write changes `read_by`; by default the conversation becomes unread for everyone. */
+  readBy?: ReadByUpdate;
 }
+
+/** `reset` marks it unread for everyone; `keepForUserId` keeps that user's read entry. */
+export type ReadByUpdate = 'reset' | { keepForUserId: string };
 
 export interface AppendSteerRequest {
   id: string;
@@ -217,6 +221,7 @@ export type PersistentToolCallStep = ConversationRoundStepMixin<
 export type PersistentConversationRoundStep =
   | PersistentToolCallStep
   | ReasoningStep
+  | ModelReasoningStep
   | CompactionStep
   | BackgroundAgentCompleteStep
   | AskUserQuestionStep
@@ -286,4 +291,11 @@ export type NormalizedConversation = Conversation & {
 export interface ConversationWriteOptions {
   /** The code path performing the write, recorded on the trigger event. */
   source: ConversationWriteSource;
+}
+
+export interface CreateThreadRequest {
+  parentId: string;
+  threadId?: string;
+  cutEventId?: string;
+  title?: string;
 }
