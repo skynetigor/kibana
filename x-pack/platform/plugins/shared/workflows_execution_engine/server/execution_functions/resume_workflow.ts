@@ -103,6 +103,7 @@ async function resumeWorkflowWithRequest({
     esClient,
     workflowTaskManager,
     workflowExecutionCursor,
+    telemetryClient,
   } = setupResult;
 
   const loadedExecution = workflowExecutionState.getWorkflowExecution();
@@ -197,6 +198,14 @@ async function resumeWorkflowWithRequest({
       logger,
       workflowRunId,
     });
+
+    if (telemetryClient && stepIoService) {
+      telemetryClient.reportWorkflowExecutionTaskPerformance({
+        workflowExecution: workflowExecutionState.getWorkflowExecution(),
+        taskType: 'resume',
+        metrics: stepIoService.finishMetrics(),
+      });
+    }
   }
 
   await handlePostExecutionLoop({

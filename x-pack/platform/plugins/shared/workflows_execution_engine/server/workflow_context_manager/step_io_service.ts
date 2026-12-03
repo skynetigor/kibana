@@ -86,6 +86,10 @@ export const composeStepIoCacheKey = (
   contextId: string
 ): string => `${type}:${contextId}`;
 
+/** Matches LRU sizing: unmeasured entries still contribute at least 1 byte. */
+const entrySizeBytes = (size: number | null | undefined): number =>
+  size != null && Number.isFinite(size) ? Math.max(1, Math.ceil(size)) : 1;
+
 /**
  * Owns the read cache for step inputs and outputs and routes IO reads/writes
  * between the LRU cache and `WorkflowExecutionState`.
@@ -125,7 +129,10 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
     this.maxEntryBytes = maxEntryBytes;
     this.logger = logger.get('step_io');
     this.cache = new StepIoCache(maxBytes, logger);
-    this.metrics = new StepIoMetricsCollector(this.cache);
+    this.metrics = new StepIoMetricsCollector(() => this.memorySnapshot(), {
+      maxCacheBytes: maxBytes,
+      maxAdmitBytes: maxEntryBytes,
+    });
   }
 
   /**
@@ -191,12 +198,16 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
         if (doc !== undefined) {
           result.set(ioId, doc.value);
           const size = doc.size ?? safeOutputSize(doc.value) ?? undefined;
+          this.metrics.recordPayloadSize(size);
           if (this.entryFitsCache(size)) {
             this.cache.set(composeStepIoCacheKey(type, contextId), doc);
+          } else if (size !== undefined) {
+            this.metrics.recordAdmitRejected();
           }
         }
       }
     }
+    this.metrics.observeMemory();
     return result;
   }
 
@@ -260,6 +271,7 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
         this.inFlightIo.delete(entry.id);
       }
     }
+    this.metrics.observeMemory();
   }
 
   /** Unflushed write first, then the document currently in `bulkCreate`. */
@@ -268,12 +280,12 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
   }
 
   public write({ executionId, contextId, type, value, sizeBytes }: StepIoWriteArgs): EsExecutionIo {
-    this.metrics.recordWrite();
     const measuredBytes =
       sizeBytes !== undefined && Number.isFinite(sizeBytes) && sizeBytes >= 0
         ? sizeBytes
         : undefined;
     const sizeForCache = measuredBytes ?? safeOutputSize(value) ?? undefined;
+    this.metrics.recordWrite(sizeForCache);
     const ioEntry: EsExecutionIo = {
       id: executionIoId(type, executionId),
       executionId,
@@ -294,7 +306,11 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
       // Drop a prior resident entry for this key when the new value cannot fit
       // (oversized replace must not leave a stale smaller payload).
       this.cache.delete(cacheKey);
+      if (sizeForCache !== undefined) {
+        this.metrics.recordAdmitRejected();
+      }
     }
+    this.metrics.observeMemory();
 
     return ioEntry;
   }
@@ -342,6 +358,51 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
     return {
       cacheEntries: this.cache.size,
       cacheBytes: this.cache.totalBytes,
+    };
+  }
+
+  /** Live write-pipeline + LRU sizes for metrics sampling. */
+  private memorySnapshot(): {
+    cacheBytes: number;
+    cacheEntries: number;
+    liveBytes: number;
+    liveEntries: number;
+    residentBytes: number;
+    residentEntries: number;
+    evictions: number;
+  } {
+    const residentSizes = new Map<string, number>();
+    let liveBytes = 0;
+    let liveEntries = 0;
+    for (const entry of this.pendingIo.values()) {
+      const bytes = entrySizeBytes(entry.size);
+      liveEntries += 1;
+      liveBytes += bytes;
+      residentSizes.set(entry.id, bytes);
+    }
+    for (const entry of this.inFlightIo.values()) {
+      const bytes = entrySizeBytes(entry.size);
+      liveEntries += 1;
+      liveBytes += bytes;
+      residentSizes.set(entry.id, bytes);
+    }
+    this.cache.forEach((entry) => {
+      if (!residentSizes.has(entry.id)) {
+        residentSizes.set(entry.id, entrySizeBytes(entry.size));
+      }
+    });
+    let residentBytes = 0;
+    for (const bytes of residentSizes.values()) {
+      residentBytes += bytes;
+    }
+    return {
+      cacheBytes: this.cache.totalBytes,
+      cacheEntries: this.cache.size,
+      liveBytes,
+      liveEntries,
+      residentBytes,
+      residentEntries: residentSizes.size,
+      evictions: this.cache.evictions,
     };
   }
 

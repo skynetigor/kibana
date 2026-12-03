@@ -625,7 +625,6 @@ export class WorkflowExecutionRuntimeManager {
     } as EsWorkflowExecution;
 
     const outputSizeStats = this.stepIoService.getOutputSizeStats();
-    this.stepIoService.finishMetrics();
     this.telemetryClient.reportWorkflowExecutionTerminated({
       workflowExecution: finalWorkflowExecution,
       stepExecutions,

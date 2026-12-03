@@ -22,7 +22,7 @@ import { WorkflowExecutionState } from '../workflow_execution_state';
  * the service under test plus the state so suites can seed step docs via
  * the existing `upsertStep` API.
  */
-function buildHarness(opts: { maxBytes?: number } = {}) {
+function buildHarness(opts: { maxBytes?: number; maxEntryBytes?: number } = {}) {
   const workflowExecutionRepository = {
     updateWorkflowExecution: jest.fn(),
     getWorkflowExecutionCancelState: jest.fn().mockResolvedValue(undefined),
@@ -54,6 +54,7 @@ function buildHarness(opts: { maxBytes?: number } = {}) {
     ioClient: ioClient as unknown as ExecutionsIoClient,
     logger: loggerMock.create(),
     maxBytes: opts.maxBytes ?? Infinity,
+    maxEntryBytes: opts.maxEntryBytes ?? Infinity,
   });
 
   return { state, service, stepExecutionRepository, workflowExecutionRepository, ioClient };
@@ -280,11 +281,51 @@ describe('StepIoService', () => {
       expect(report.reads).toBe(2);
       expect(report.liveHits).toBe(0);
       expect(report.cacheHits).toBe(1);
+      expect(report.hitRate).toBe(0.5);
       expect(report.esFetches).toBe(1);
       expect(report.esFetchCalls).toBe(1);
-      expect(report.esFetchAverageMs).toBeGreaterThanOrEqual(0);
+      expect(report.esFetchTotalMs).toBeGreaterThanOrEqual(0);
+      expect(report.esFetchMaxMs).toBeGreaterThanOrEqual(0);
+      expect(report.cacheEvictions).toBe(0);
+      expect(report.admitRejected).toBe(0);
+      expect(report.largestPayloadBytes).toBe(8);
+      expect(report.livePeakBytes).toBe(16);
+      expect(report.cachePeakBytes).toBeGreaterThanOrEqual(16);
+      expect(report.residentPeakBytes).toBeGreaterThanOrEqual(16);
+      expect(report.limits.maxCacheBytes).toBe(Infinity);
+    });
+
+    it('counts LRU pressure evictions', () => {
+      // Two 9-byte entries cannot both stay in a 10-byte budget.
+      const { service } = buildHarness({ maxBytes: 10 });
+      writeOutput(service, 'a', { v: 'a' }, 9);
+      writeOutput(service, 'b', { v: 'b' }, 9);
+
+      expect(service.finishMetrics().cacheEvictions).toBe(1);
+    });
+
+    it('peaks unique resident memory while payloads are still live', () => {
+      const { service } = buildHarness();
+      writeOutput(service, 'a', { v: 1 }, 100);
+      writeOutput(service, 'b', { v: 2 }, 50);
+
+      const report = service.finishMetrics();
+      expect(report.cachePeakBytes).toBe(150);
+      expect(report.livePeakBytes).toBe(150);
+      // Same payloads in live and cache — resident counts each id once.
+      expect(report.residentPeakBytes).toBe(150);
+      expect(report.residentPeakEntries).toBe(2);
+      expect(report.largestPayloadBytes).toBe(100);
+    });
+
+    it('counts sized payloads refused by the admit cap', () => {
+      const { service } = buildHarness({ maxBytes: 1000, maxEntryBytes: 50 });
+      writeOutput(service, 'big', { v: 1 }, 200);
+
+      expect(service.finishMetrics().admitRejected).toBe(1);
     });
   });
+
 
   describe('accessibility-keyed cache', () => {
     it('overwrites the same contextId when a newer execution writes', async () => {

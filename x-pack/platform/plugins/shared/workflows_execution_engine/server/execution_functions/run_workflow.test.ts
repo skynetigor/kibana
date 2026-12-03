@@ -17,6 +17,7 @@ import {
   createFakeKibanaRequest,
   createMockLogger,
   createMockStepExecutionRepository,
+  createMockTelemetryClient,
   createMockWorkflowExecutionEngineConfig,
   createMockWorkflowExecutionRepository,
   createMockWorkflowRuntime,
@@ -420,6 +421,23 @@ describe('runWorkflow', () => {
             dependencies,
             fakeRequest,
             signal: taskAbortController.signal,
+          })
+        );
+      });
+
+      it('reports task performance metrics after the execution loop', async () => {
+        const telemetryClient = createMockTelemetryClient();
+        mockSetupDependencies.mockResolvedValue({
+          ...buildMockSetupDependenciesReturn({ workflowRuntime, workflowExecutionRepository }),
+          telemetryClient,
+        });
+
+        await runWorkflowWithDefaults();
+
+        expect(telemetryClient.reportWorkflowExecutionTaskPerformance).toHaveBeenCalledWith(
+          expect.objectContaining({
+            taskType: 'run',
+            metrics: expect.objectContaining({ writes: 0 }),
           })
         );
       });

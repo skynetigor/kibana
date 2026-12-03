@@ -282,6 +282,14 @@ async function runWorkflowWithRequest({
       logger,
       workflowRunId,
     });
+
+    if (telemetryClient && stepIoService) {
+      telemetryClient.reportWorkflowExecutionTaskPerformance({
+        workflowExecution: workflowExecutionState.getWorkflowExecution(),
+        taskType: 'run',
+        metrics: stepIoService.finishMetrics(),
+      });
+    }
   }
 
   await handlePostExecutionLoop({
