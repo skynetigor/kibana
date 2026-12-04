@@ -46,6 +46,7 @@ describe('DataSetStepImpl', () => {
       finishStep: jest.fn().mockResolvedValue(undefined),
       failStep: jest.fn().mockResolvedValue(undefined),
       setInput: jest.fn().mockResolvedValue(undefined),
+      writeMainScopeVariables: jest.fn(),
       getCurrentStepState: jest.fn(),
       setCurrentStepState: jest.fn().mockResolvedValue(undefined),
       stepExecutionId: 'test-step-exec-id',
@@ -127,15 +128,15 @@ describe('DataSetStepImpl', () => {
     it('should set variables and return them as output', async () => {
       await dataSetStep.run();
 
-      // Variables are now stored as step output, not via setVariables.
-      // The base atomic node forwards a measured size as the second arg of
-      // finishStep (Layer 2), so we tolerate any positive number here.
+      const expected = {
+        user_id: '12345',
+        email: 'user@example.com',
+        is_active: true,
+      };
+      expect(mockStepExecutionRuntime.writeMainScopeVariables).toHaveBeenCalledWith(expected);
+      // Dual write: step output remains for history/UI.
       expect(mockStepExecutionRuntime.finishStep).toHaveBeenCalledWith(
-        {
-          user_id: '12345',
-          email: 'user@example.com',
-          is_active: true,
-        },
+        expected,
         expect.any(Number)
       );
       expect(mockWorkflowLogger.logDebug).toHaveBeenCalledWith('Set 3 variable(s)');
@@ -319,6 +320,7 @@ describe('DataSetStepImpl', () => {
 
       await dataSetStep.run();
 
+      expect(mockStepExecutionRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
       expect(mockStepExecutionRuntime.failStep).toHaveBeenCalled();
       expect(mockWorkflowLogger.logError).toHaveBeenCalledWith(
         'Failed to set variables: invalid input type',
@@ -331,6 +333,7 @@ describe('DataSetStepImpl', () => {
 
       await dataSetStep.run();
 
+      expect(mockStepExecutionRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
       expect(mockStepExecutionRuntime.failStep).toHaveBeenCalled();
       expect(mockWorkflowLogger.logError).toHaveBeenCalledWith(
         'Failed to set variables: invalid input type',
@@ -343,6 +346,7 @@ describe('DataSetStepImpl', () => {
 
       await dataSetStep.run();
 
+      expect(mockStepExecutionRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
       expect(mockStepExecutionRuntime.failStep).toHaveBeenCalled();
     });
 

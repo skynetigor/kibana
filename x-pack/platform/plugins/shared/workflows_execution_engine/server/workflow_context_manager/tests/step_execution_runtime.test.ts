@@ -9,7 +9,13 @@ import type { JsonValue } from '@kbn/utility-types';
 import type { EsWorkflowExecution, EsWorkflowStepExecution, StackFrame } from '@kbn/workflows';
 import { ExecutionStatus } from '@kbn/workflows';
 import type { GraphNodeUnion, WorkflowGraph } from '@kbn/workflows/graph';
-import { ExecutionError, executionIoId } from '@kbn/workflows/server';
+import {
+  ExecutionError,
+  MAIN_VARIABLE_SCOPE,
+  buildVariableStorageId,
+  executionIoId,
+  variableExecutionIoId,
+} from '@kbn/workflows/server';
 import { KibanaApiCallError } from '@kbn/workflows-extensions/server';
 import type { EsExecutionIo } from '../../repositories/data_access_layer/implementations/executions_io/types';
 import { createMockWorkflowEventLogger } from '../../workflow_event_logger/mocks';
@@ -22,25 +28,22 @@ import type { WorkflowExecutionState } from '../workflow_execution_state';
 /**
  * Builds a `StepIoService` test double that owns its own IO maps — mirrors
  * the production split where state holds metadata only and the service is
- * sovereign over `input` / `output`. Lifecycle writes still go through
- * `state.upsertStep`; the runtime tests assert against those calls directly.
+ * sovereign over `input` / `output` / `variable`. Lifecycle writes still go
+ * through `state.upsertStep`; the runtime tests assert against those calls directly.
  */
 function createPassthroughStepIoService(): StepIoService {
   const inputs = new Map<string, JsonValue>();
   const outputs = new Map<string, JsonValue | null>();
+  const variables = new Map<string, JsonValue | null>();
   const sizes = new Map<string, number>();
-  const write = (args: {
-    executionId: string;
-    contextId: string;
-    type: 'input' | 'output';
-    value: JsonValue | null;
-    sizeBytes?: number;
-  }) => {
+  const write = (args: StepIoWriteArgs) => {
     const { executionId, type, value, sizeBytes } = args;
     if (type === 'input') {
       if (value != null) {
         inputs.set(executionId, value);
       }
+    } else if (type === 'variable') {
+      variables.set(executionId, value);
     } else {
       outputs.set(executionId, value);
       if (sizeBytes !== undefined && Number.isFinite(sizeBytes) && sizeBytes >= 0) {
@@ -61,6 +64,9 @@ function createPassthroughStepIoService(): StepIoService {
         }
         if (type === 'output' && outputs.has(executionId)) {
           values.set(executionIoId(type, executionId), outputs.get(executionId));
+        }
+        if (type === 'variable' && variables.has(executionId)) {
+          values.set(executionIoId(type, executionId), variables.get(executionId));
         }
       }
       return values;
@@ -247,6 +253,68 @@ describe('StepExecutionRuntime', () => {
         expect.objectContaining({ state: undefined })
       );
       expect(underTest.isInputRecorded).toBe(false);
+    });
+  });
+
+  describe('writeMainScopeVariables', () => {
+    it('writes each key as variable IO and updates the workflow directory', async () => {
+      underTest.writeMainScopeVariables({ userId: 'alice', count: 2 });
+
+      const userStorageId = buildVariableStorageId({
+        workflowExecutionId: 'testWorkflowExecutionid',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'userId',
+      });
+      const countStorageId = buildVariableStorageId({
+        workflowExecutionId: 'testWorkflowExecutionid',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'count',
+      });
+      expect(stepIoService.write).toHaveBeenCalledWith(
+        expect.objectContaining({
+          executionId: userStorageId,
+          type: 'variable',
+          value: 'alice',
+        })
+      );
+      expect(stepIoService.write).toHaveBeenCalledWith(
+        expect.objectContaining({
+          executionId: countStorageId,
+          type: 'variable',
+          value: 2,
+        })
+      );
+      expect(workflowExecutionState.updateWorkflowExecution).toHaveBeenCalledWith({
+        state: {
+          variables: {
+            userId: variableExecutionIoId({
+              workflowExecutionId: 'testWorkflowExecutionid',
+              scope: MAIN_VARIABLE_SCOPE,
+              name: 'userId',
+            }),
+            count: variableExecutionIoId({
+              workflowExecutionId: 'testWorkflowExecutionid',
+              scope: MAIN_VARIABLE_SCOPE,
+              name: 'count',
+            }),
+          },
+        },
+      });
+
+      const batch = await stepIoService.readBatch([
+        {
+          executionId: userStorageId,
+          contextId: `${MAIN_VARIABLE_SCOPE}:userId`,
+          type: 'variable',
+        },
+        {
+          executionId: countStorageId,
+          contextId: `${MAIN_VARIABLE_SCOPE}:count`,
+          type: 'variable',
+        },
+      ]);
+      expect(batch.get(executionIoId('variable', userStorageId))).toBe('alice');
+      expect(batch.get(executionIoId('variable', countStorageId))).toBe(2);
     });
   });
 
