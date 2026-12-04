@@ -984,7 +984,7 @@ describe('WorkflowExecutionRuntimeManager', () => {
     });
   });
 
-  describe('writeMainScopeVariables', () => {
+  describe('writeScopedVariables', () => {
     const installWorkflowState = () => {
       (workflowExecutionState.updateWorkflowExecution as jest.Mock).mockImplementation(
         (update: { state?: EsWorkflowExecution['state'] }) => {
@@ -1017,7 +1017,7 @@ describe('WorkflowExecutionRuntimeManager', () => {
 
     it('writes each key as variable IO and updates the workflow directory', async () => {
       installWorkflowState();
-      underTest.writeMainScopeVariables({ userId: 'alice', count: 2 });
+      underTest.writeScopedVariables({ userId: 'alice', count: 2 }, []);
 
       const userStorageId = buildVariableStorageId({
         workflowExecutionId: 'testWorkflowExecutionid',
@@ -1078,8 +1078,8 @@ describe('WorkflowExecutionRuntimeManager', () => {
 
     it('overwrites the same variable IO id on reassignment and keeps the directory entry', async () => {
       installWorkflowState();
-      underTest.writeMainScopeVariables({ count: 1 });
-      underTest.writeMainScopeVariables({ count: 99 });
+      underTest.writeScopedVariables({ count: 1 }, []);
+      underTest.writeScopedVariables({ count: 99 }, []);
 
       const countStorageId = buildVariableStorageId({
         workflowExecutionId: 'testWorkflowExecutionid',
@@ -1107,9 +1107,9 @@ describe('WorkflowExecutionRuntimeManager', () => {
 
     it('keeps one directory entry per key across repeated foreach-style overwrites', async () => {
       installWorkflowState();
-      underTest.writeMainScopeVariables({ item: 'a', index: 0 });
-      underTest.writeMainScopeVariables({ item: 'b', index: 1 });
-      underTest.writeMainScopeVariables({ item: 'c', index: 2 });
+      underTest.writeScopedVariables({ item: 'a', index: 0 }, []);
+      underTest.writeScopedVariables({ item: 'b', index: 1 }, []);
+      underTest.writeScopedVariables({ item: 'c', index: 2 }, []);
 
       expect(Object.keys(workflowExecution.state?.variables ?? {}).sort()).toEqual([
         'index',
@@ -1130,6 +1130,148 @@ describe('WorkflowExecutionRuntimeManager', () => {
         },
       ]);
       expect(batch.get(executionIoId('variable', itemStorageId))).toBe('c');
+    });
+
+    it('writes branch-scoped variable IO and updates only the synthetic branch directory', async () => {
+      installWorkflowState();
+      workflowExecution = {
+        ...workflowExecution,
+        state: {
+          variables: {
+            shared: variableExecutionIoId({
+              workflowExecutionId: 'testWorkflowExecutionid',
+              scope: MAIN_VARIABLE_SCOPE,
+              name: 'shared',
+            }),
+          },
+        },
+      };
+      (workflowExecutionState.getWorkflowExecution as jest.Mock).mockReturnValue(workflowExecution);
+
+      const branchFrames: StackFrame[] = [
+        {
+          stepId: 'fanOut',
+          nestedScopes: [
+            {
+              nodeId: 'enterParallel_fanOut',
+              nodeType: 'enter-parallel',
+              scopeId: '0',
+            },
+          ],
+        },
+      ];
+      const syntheticId = 'synthetic-branch-0';
+      const syntheticState: { variables?: Record<string, string> } = { variables: {} };
+
+      (workflowExecutionState.getLatestStepExecution as jest.Mock).mockImplementation(
+        (stepId: string) => {
+          if (stepId === 'fanOut') {
+            return {
+              id: 'parallel-exec',
+              stepId: 'fanOut',
+              state: {
+                branches: [{ index: 0, syntheticStepExecutionId: syntheticId }],
+              },
+            };
+          }
+          return undefined;
+        }
+      );
+      (workflowExecutionState.getStepExecution as jest.Mock).mockImplementation((id: string) => {
+        if (id === syntheticId) {
+          return { id: syntheticId, stepId: 'branch-0', state: syntheticState };
+        }
+        return undefined;
+      });
+      (workflowExecutionState.upsertStep as jest.Mock).mockImplementation(
+        (step: { id: string; state?: { variables?: Record<string, string> } }) => {
+          if (step.id === syntheticId && step.state?.variables) {
+            syntheticState.variables = step.state.variables;
+          }
+        }
+      );
+
+      underTest.writeScopedVariables({ local: 'branch-only', shared: 'shadow' }, branchFrames);
+
+      const scopeToken = 'enterParallel_fanOut:0';
+      const localStorageId = buildVariableStorageId({
+        workflowExecutionId: 'testWorkflowExecutionid',
+        scope: scopeToken,
+        name: 'local',
+      });
+      const sharedStorageId = buildVariableStorageId({
+        workflowExecutionId: 'testWorkflowExecutionid',
+        scope: scopeToken,
+        name: 'shared',
+      });
+
+      expect(stepIoService.write).toHaveBeenCalledWith(
+        expect.objectContaining({
+          executionId: localStorageId,
+          type: 'variable',
+          value: 'branch-only',
+        })
+      );
+      expect(stepIoService.write).toHaveBeenCalledWith(
+        expect.objectContaining({
+          executionId: sharedStorageId,
+          type: 'variable',
+          value: 'shadow',
+        })
+      );
+      // Main directory unchanged (shadow stays branch-local).
+      expect(workflowExecution.state?.variables).toEqual({
+        shared: variableExecutionIoId({
+          workflowExecutionId: 'testWorkflowExecutionid',
+          scope: MAIN_VARIABLE_SCOPE,
+          name: 'shared',
+        }),
+      });
+      expect(syntheticState.variables).toEqual({
+        local: variableExecutionIoId({
+          workflowExecutionId: 'testWorkflowExecutionid',
+          scope: scopeToken,
+          name: 'local',
+        }),
+        shared: variableExecutionIoId({
+          workflowExecutionId: 'testWorkflowExecutionid',
+          scope: scopeToken,
+          name: 'shared',
+        }),
+      });
+    });
+
+    it('seeds an empty main directory when the first data.set is branch-scoped', () => {
+      installWorkflowState();
+      const branchFrames: StackFrame[] = [
+        {
+          stepId: 'fanOut',
+          nestedScopes: [
+            {
+              nodeId: 'enterParallel_fanOut',
+              nodeType: 'enter-parallel',
+              scopeId: '1',
+            },
+          ],
+        },
+      ];
+      const syntheticId = 'synthetic-branch-1';
+      (workflowExecutionState.getLatestStepExecution as jest.Mock).mockReturnValue({
+        id: 'parallel-exec',
+        stepId: 'fanOut',
+        state: {
+          branches: [{ index: 0 }, { index: 1, syntheticStepExecutionId: syntheticId }],
+        },
+      });
+      (workflowExecutionState.getStepExecution as jest.Mock).mockReturnValue({
+        id: syntheticId,
+        stepId: 'branch-1',
+        state: { variables: {} },
+      });
+
+      underTest.writeScopedVariables({ onlyInBranch: true }, branchFrames);
+
+      expect(workflowExecution.state?.variables).toEqual({});
     });
   });
 

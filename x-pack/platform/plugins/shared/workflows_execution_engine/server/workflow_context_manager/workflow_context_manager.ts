@@ -35,11 +35,11 @@ import type { RuntimeGraphView } from './workflow_runtime_graph';
 import { WorkflowScopeStack } from './workflow_scope_stack';
 import {
   combineVariablesReferences,
-  hasVariableDirectory,
   variableNamesForReference,
   variableStepIoRefFromDirectoryId,
   type WorkflowVariableDirectory,
 } from './workflow_variable_directory';
+import { resolveVisibleVariableDirectory } from './workflow_variable_scope';
 import {
   callKibanaApi,
   type CallKibanaApiParams,
@@ -121,14 +121,13 @@ export function resolveRehydrationTargets(
   if (nodeRefs.steps) addSteps(nodeRefs.steps);
   if (conditionRefs?.steps) addSteps(conditionRefs.steps);
 
-  // `getVariables()` needs the bindings this node reads. New runs use the directory and
-  // only the named (or all) variable IO docs. Legacy runs without a directory still load
-  // every `data.set` output for the merge path.
+  // `getVariables()` needs the bindings this node reads. New runs use the visible
+  // directory (main + active branch fallthrough) and only the named (or all) variable
+  // IO docs. Legacy runs without a directory still load every `data.set` output.
   const variablesRef = combineVariablesReferences(nodeRefs.variables, conditionRefs?.variables);
   if (variablesRef) {
-    const workflowState = state.getWorkflowExecution().state;
-    if (hasVariableDirectory(workflowState)) {
-      const { variables: directory } = workflowState;
+    const directory = resolveVisibleVariableDirectory(state, stackFrames ?? []);
+    if (directory) {
       for (const name of variableNamesForReference(variablesRef, directory)) {
         const ref = variableStepIoRefFromDirectoryId(directory[name]);
         if (ref) {
@@ -435,28 +434,30 @@ export class WorkflowContextManager {
 
   /**
    * Resolves `variables` for the current snapshot.
-   * New runs build from variable IO via the execution directory; legacy runs merge
-   * `data.set` outputs. Memoised per directory signature or data.set count.
+   * New runs build from variable IO via the visible directory (main + branch
+   * fallthrough); legacy runs merge `data.set` outputs. Memoised per directory
+   * signature or data.set count.
    */
   public getVariables(): Record<string, unknown> {
     const { workflowExecutionState: state } = this;
-    const workflowState = state.getWorkflowExecution().state;
-    const version = hasVariableDirectory(workflowState)
-      ? `dir:${Object.entries(workflowState.variables)
+    const directory = resolveVisibleVariableDirectory(state, this.stackFrames);
+    const version = directory
+      ? `dir:${Object.entries(directory)
           .map(([name, ioId]) => `${name}=${ioId}`)
           .sort()
           .join(',')}`
       : String(state.getDataSetStepExecutionCount());
     if (this.variablesCache?.version !== version) {
-      this.variablesCache = { version, value: this.computeVariables() };
+      this.variablesCache = { version, value: this.computeVariables(directory) };
     }
     return { ...this.variablesCache.value };
   }
 
-  private computeVariables(): Record<string, unknown> {
-    const workflowState = this.workflowExecutionState.getWorkflowExecution().state;
-    if (hasVariableDirectory(workflowState)) {
-      return this.computeVariablesFromDirectory(workflowState.variables);
+  private computeVariables(
+    directory: WorkflowVariableDirectory | undefined
+  ): Record<string, unknown> {
+    if (directory) {
+      return this.computeVariablesFromDirectory(directory);
     }
     return this.computeVariablesFromDataSetOutputs();
   }

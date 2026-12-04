@@ -2499,6 +2499,165 @@ describe('WorkflowContextManager', () => {
         '#from-directory'
       );
     });
+
+    it('falls through from branch directory to main and shadows shared keys', async () => {
+      const bareWorkflow: WorkflowYaml = {
+        ...workflow,
+        steps: [
+          {
+            name: 'consumer',
+            type: 'console',
+            with: { message: '{{ variables }}' },
+          } as ConnectorStep,
+        ],
+      };
+      const bareGraph = WorkflowGraph.fromWorkflowDefinition(bareWorkflow);
+      const bareNode = bareGraph.getAllNodes().find((candidate) => candidate.stepId === 'consumer');
+      expect(bareNode).toBeDefined();
+
+      const branchScope = 'enterParallel_fanOut:0';
+      const mainChannelIoId = variableExecutionIoId({
+        workflowExecutionId: 'exec-1',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'channel',
+      });
+      const mainOnlyIoId = variableExecutionIoId({
+        workflowExecutionId: 'exec-1',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'mainOnly',
+      });
+      const branchChannelIoId = variableExecutionIoId({
+        workflowExecutionId: 'exec-1',
+        scope: branchScope,
+        name: 'channel',
+      });
+      const branchOnlyIoId = variableExecutionIoId({
+        workflowExecutionId: 'exec-1',
+        scope: branchScope,
+        name: 'branchOnly',
+      });
+      const mainChannelStorageId = buildVariableStorageId({
+        workflowExecutionId: 'exec-1',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'channel',
+      });
+      const mainOnlyStorageId = buildVariableStorageId({
+        workflowExecutionId: 'exec-1',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'mainOnly',
+      });
+      const branchChannelStorageId = buildVariableStorageId({
+        workflowExecutionId: 'exec-1',
+        scope: branchScope,
+        name: 'channel',
+      });
+      const branchOnlyStorageId = buildVariableStorageId({
+        workflowExecutionId: 'exec-1',
+        scope: branchScope,
+        name: 'branchOnly',
+      });
+
+      const stepIoService = {
+        readBatch: jest.fn(async (refs: readonly StepIoRef[]) => {
+          const values = new Map<string, unknown>();
+          for (const ref of refs) {
+            if (ref.executionId === branchChannelStorageId) {
+              values.set(executionIoId('variable', branchChannelStorageId), '#branch');
+            }
+            if (ref.executionId === mainChannelStorageId) {
+              values.set(executionIoId('variable', mainChannelStorageId), '#main');
+            }
+            if (ref.executionId === mainOnlyStorageId) {
+              values.set(executionIoId('variable', mainOnlyStorageId), true);
+            }
+            if (ref.executionId === branchOnlyStorageId) {
+              values.set(executionIoId('variable', branchOnlyStorageId), 'local');
+            }
+          }
+          return values;
+        }),
+      } as unknown as StepIoService;
+
+      const branchFrames: StackFrame[] = [
+        {
+          stepId: 'fanOut',
+          nestedScopes: [
+            {
+              nodeId: 'enterParallel_fanOut',
+              nodeType: 'enter-parallel',
+              scopeId: '0',
+            },
+          ],
+        },
+      ];
+
+      const workflowExecutionState = {
+        getWorkflowExecution: jest.fn().mockReturnValue({
+          id: 'exec-1',
+          workflowId: 'wf-1',
+          spaceId: 'default',
+          createdAt: '2023-01-01T00:00:00.000Z',
+          startedAt: '2023-01-01T00:00:00.000Z',
+          workflowDefinition: bareWorkflow,
+          scopeStack: [],
+          state: {
+            variables: {
+              channel: mainChannelIoId,
+              mainOnly: mainOnlyIoId,
+            },
+          },
+        }),
+        getDataSetStepExecutions: jest.fn().mockReturnValue([]),
+        getDataSetStepExecutionCount: jest.fn().mockReturnValue(0),
+        getLatestStepExecution: jest.fn().mockReturnValue({
+          id: 'parallel-exec',
+          stepId: 'fanOut',
+          state: {
+            branches: [{ index: 0, syntheticStepExecutionId: 'synthetic-0' }],
+          },
+        }),
+        getStepExecution: jest.fn().mockImplementation((id: string) => {
+          if (id === 'synthetic-0') {
+            return {
+              id,
+              stepId: 'branch-0',
+              state: {
+                variables: {
+                  channel: branchChannelIoId,
+                  branchOnly: branchOnlyIoId,
+                },
+              },
+            };
+          }
+          return undefined;
+        }),
+      } as unknown as WorkflowExecutionState;
+
+      const underTest = new WorkflowContextManager({
+        templateEngine: new WorkflowTemplatingEngine(),
+        node: bareNode as AtomicGraphNode,
+        stackFrames: branchFrames,
+        workflowExecutionGraph: bareGraph,
+        workflowExecutionState,
+        stepIoService,
+        esClient: {} as any,
+        dependencies,
+        fakeRequest: {} as KibanaRequest,
+        coreStart: {} as CoreStart,
+      });
+
+      await underTest.prepareContext();
+
+      expect(underTest.getVariables()).toEqual({
+        channel: '#branch',
+        mainOnly: true,
+        branchOnly: 'local',
+      });
+      // Shadow uses the branch IO id; main channel doc is not fetched.
+      expect(stepIoService.readBatch).toHaveBeenCalledWith(
+        expect.not.arrayContaining([expect.objectContaining({ executionId: mainChannelStorageId })])
+      );
+    });
   });
 
   describe('prepareContext', () => {

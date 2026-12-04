@@ -51,12 +51,13 @@ describe('DataSetStepImpl', () => {
       stepExecutionId: 'test-step-exec-id',
       abortController: stepContextAbortController,
       flushEventLogs: jest.fn().mockResolvedValue(undefined),
+      scopeStack: { stackFrames: [] },
       node: {},
     } as any;
 
     mockWorkflowRuntime = {
       navigateToNextNode: jest.fn(),
-      writeMainScopeVariables: jest.fn(),
+      writeScopedVariables: jest.fn(),
     } as any;
 
     mockWorkflowLogger = {
@@ -133,7 +134,7 @@ describe('DataSetStepImpl', () => {
         email: 'user@example.com',
         is_active: true,
       };
-      expect(mockWorkflowRuntime.writeMainScopeVariables).toHaveBeenCalledWith(expected);
+      expect(mockWorkflowRuntime.writeScopedVariables).toHaveBeenCalledWith(expected, []);
       // Dual write: step output remains for history/UI.
       expect(mockStepExecutionRuntime.finishStep).toHaveBeenCalledWith(
         expected,
@@ -320,7 +321,7 @@ describe('DataSetStepImpl', () => {
 
       await dataSetStep.run();
 
-      expect(mockWorkflowRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
+      expect(mockWorkflowRuntime.writeScopedVariables).not.toHaveBeenCalled();
       expect(mockStepExecutionRuntime.failStep).toHaveBeenCalled();
       expect(mockWorkflowLogger.logError).toHaveBeenCalledWith(
         'Failed to set variables: invalid input type',
@@ -333,7 +334,7 @@ describe('DataSetStepImpl', () => {
 
       await dataSetStep.run();
 
-      expect(mockWorkflowRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
+      expect(mockWorkflowRuntime.writeScopedVariables).not.toHaveBeenCalled();
       expect(mockStepExecutionRuntime.failStep).toHaveBeenCalled();
       expect(mockWorkflowLogger.logError).toHaveBeenCalledWith(
         'Failed to set variables: invalid input type',
@@ -346,7 +347,7 @@ describe('DataSetStepImpl', () => {
 
       await dataSetStep.run();
 
-      expect(mockWorkflowRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
+      expect(mockWorkflowRuntime.writeScopedVariables).not.toHaveBeenCalled();
       expect(mockStepExecutionRuntime.failStep).toHaveBeenCalled();
     });
 
