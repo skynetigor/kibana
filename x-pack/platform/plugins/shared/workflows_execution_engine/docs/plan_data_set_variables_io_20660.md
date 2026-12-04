@@ -11,6 +11,22 @@
 - Each phase ends with **one commit** (message suggestions below).
 - **Parallel is last.** Phases 1–5 ship **main-scope only** (sequential / `foreach` / `on_failure` / `if` all write and read **main**). Inside a parallel branch, behavior may still follow today’s merge until Phase 6–7.
 - Do not invent APIs beyond what the explore doc decided; follow existing `StepIoService` / foreach-iteration patterns.
+- **Integration and Scout tests are not touched** in any phase. Prefer package **unit tests** (and only the engine-local coverage already implied per phase). Do not add, migrate, or rewrite FTR/Scout/API integration suites for this work unless a later explicit decision reopens that.
+- **Code quality is mandatory in every phase** (see below). A phase that ships unclear, unreviewable, or incorrect code is **not done**, even if behavior looks green.
+- **Do not refactor existing code without a real need** for that phase’s goal. No drive-by cleanups, renames, or “while we’re here” rewrites.
+
+### Code quality bar (every phase — non-negotiable)
+
+Produced code **MUST** be:
+
+- **Clear** — obvious intent; names and structure match the design vocabulary (directory, scope, variable IO, fallthrough).
+- **Reviewable** — small, focused diff; a reviewer can follow the phase goal without archaeology.
+- **Easy to read and understand** — linear control flow where possible; early returns; no clever density.
+- **Pattern-aligned** — reuse existing engine patterns (`StepIoService`, foreach-iteration synthetics, `prepareContext` rehydration, etc.) where they fit; do not invent a parallel style.
+- **Correct** — **no mistakes**: match decided semantics; handle invalid input; preserve legacy paths; types sound; tests prove the phase contract.
+- **No needless refactor of existing code** — change only what the phase requires; leave unrelated code alone even if it looks imperfect.
+
+If unsure, prefer the boring match to neighboring code over a novel abstraction.
 
 ## Decided constraints (do not re-open in phase PRs)
 
@@ -45,7 +61,9 @@
 **Done when**
 
 - Variable-typed IO docs round-trip in unit tests via existing client/`StepIoService` paths.
-- No product behavior change in integration tests.
+- No product behavior change for callers; existing suites left untouched.
+
+**Quality bar:** Code **MUST** be clear, reviewable, easy to read/understand, pattern-aligned, and correct — **no mistakes**. **Do not refactor existing code without a real need.** See [Code quality bar](#code-quality-bar-every-phase--non-negotiable).
 
 **Commit**
 
@@ -73,6 +91,8 @@
 **Done when**
 
 - Workflow execution can carry and flush `state.variables` without affecting current `variables` merge behavior.
+
+**Quality bar:** Code **MUST** be clear, reviewable, easy to read/understand, pattern-aligned, and correct — **no mistakes**. **Do not refactor existing code without a real need.** See [Code quality bar](#code-quality-bar-every-phase--non-negotiable).
 
 **Commit**
 
@@ -106,6 +126,8 @@
 - Step output and UI/history still see the whole `with` object.
 - `variables` in templates still works via the **old** merge path (temporary dual truth).
 
+**Quality bar:** Code **MUST** be clear, reviewable, easy to read/understand, pattern-aligned, and correct — **no mistakes**. **Do not refactor existing code without a real need.** See [Code quality bar](#code-quality-bar-every-phase--non-negotiable).
+
 **Commit**
 
 ```
@@ -137,6 +159,8 @@
 - Legacy run without directory: previous merge behavior preserved.
 - Acceptance for main-scope resume: values from variable IO + directory, not eager all-`data.set` merge.
 
+**Quality bar:** Code **MUST** be clear, reviewable, easy to read/understand, pattern-aligned, and correct — **no mistakes**. **Do not refactor existing code without a real need.** See [Code quality bar](#code-quality-bar-every-phase--non-negotiable).
+
 **Commit**
 
 ```
@@ -145,13 +169,13 @@
 
 ---
 
-## Phase 5 — Main-scope hardening and integration tests
+## Phase 5 — Main-scope hardening (unit tests only)
 
-**Goal:** Lock main-scope product behavior with integration coverage before touching parallel.
+**Goal:** Lock main-scope product behavior with **unit** coverage before touching parallel.
 
 **In scope**
 
-- Integration tests: sequential `data.set` + read; reassignment overwrite; `foreach` overwriting same keys without retaining one blob per iteration for `variables`; invalid `with`; resume mid-run with directory + variable IO.
+- Unit tests: sequential `data.set` + read; reassignment overwrite; `foreach` overwriting same keys without retaining one blob per iteration for `variables`; invalid `with`; resume mid-run with directory + variable IO.
 - Fix any gaps in flush/failure handling for variable writes.
 - Light telemetry split if cheap (variable vs step output sizes); otherwise defer naming to a follow-up commit called out in the PR.
 - Update `rfc_step_io.md` / explore notes only as needed for main-scope (optional in this commit if docs are required for review).
@@ -159,16 +183,19 @@
 **Out of scope**
 
 - Parallel graph, synthetic branch steps, post-join semantics, editor parallel isolation.
+- FTR / Scout / shared integration suites (not touched).
 
 **Done when**
 
-- Main-scope acceptance criteria from #20660 that do not require parallel are green.
-- CI scoped tests for this package pass.
+- Main-scope acceptance criteria from #20660 that do not require parallel are covered by unit tests.
+- Scoped unit test CI for this package passes.
+
+**Quality bar:** Code **MUST** be clear, reviewable, easy to read/understand, pattern-aligned, and correct — **no mistakes**. **Do not refactor existing code without a real need.** See [Code quality bar](#code-quality-bar-every-phase--non-negotiable).
 
 **Commit**
 
 ```
-[Workflows] Harden main-scope variable IO with integration tests
+[Workflows] Harden main-scope variable IO with unit tests
 ```
 
 ---
@@ -182,7 +209,7 @@
 - Graph node + step type for parallel branch enter/container (name TBD: e.g. `enter-parallel-branch` / `parallel-branch`).
 - Create/`startStep` when a branch starts; finish/fail/timeout with branch lifecycle.
 - Empty `state.variables` ready for Phase 7.
-- Unit/integration tests: synthetic docs exist per started branch; no concurrent writers to one shared directory doc yet required for variables.
+- Unit tests: synthetic docs exist per started branch; no concurrent writers to one shared directory doc yet required for variables.
 
 **Out of scope**
 
@@ -194,6 +221,8 @@
 **Done when**
 
 - Parallel runs create one synthetic step execution per started branch without regressing parallel orchestration.
+
+**Quality bar:** Code **MUST** be clear, reviewable, easy to read/understand, pattern-aligned, and correct — **no mistakes**. **Do not refactor existing code without a real need.** See [Code quality bar](#code-quality-bar-every-phase--non-negotiable).
 
 **Commit**
 
@@ -226,6 +255,8 @@
 - Sibling branches isolated; branch reads main; branch cannot mutate main; post-join main does not see branch-only keys.
 - New parallel + `data.set` paths covered by tests.
 
+**Quality bar:** Code **MUST** be clear, reviewable, easy to read/understand, pattern-aligned, and correct — **no mistakes**. **Do not refactor existing code without a real need.** See [Code quality bar](#code-quality-bar-every-phase--non-negotiable).
+
 **Commit**
 
 ```
@@ -253,6 +284,8 @@
 
 - Editor and runtime agree on main + parallel visibility rules for common templates.
 - Engine design docs match shipped runtime behavior.
+
+**Quality bar:** Code **MUST** be clear, reviewable, easy to read/understand, pattern-aligned, and correct — **no mistakes**. **Do not refactor existing code without a real need.** See [Code quality bar](#code-quality-bar-every-phase--non-negotiable).
 
 **Commit**
 
@@ -286,6 +319,8 @@
 - Shipping speculative UI in Phases 1–8.
 - Changing runtime contracts to fit an undecided UI.
 
+**Quality bar:** Code **MUST** be clear, reviewable, easy to read/understand, pattern-aligned, and correct — **no mistakes**. **Do not refactor existing code without a real need.** See [Code quality bar](#code-quality-bar-every-phase--non-negotiable).
+
 **Commit** (when specified)
 
 ```
@@ -301,7 +336,7 @@
   └─ 2 (workflow state.variables)
        └─ 3 (data.set dual write)
             └─ 4 (read path + legacy + unpin)
-                 └─ 5 (main-scope integration)
+                 └─ 5 (main-scope unit harden)
                       └─ 6 (synthetic parallel branch steps)
                            └─ 7 (branch-scoped variables)
                                 └─ 8 (editor schema + engine docs)
@@ -330,3 +365,4 @@ One phase per commit inside each PR; do not squash away phase boundaries if revi
 - Per-key API “current variables” snapshot (may become Phase 9 if product wants it).
 - Changing foreach synthetic docs into their own variable scope (foreach stays on enclosing scope).
 - Execution UI details until Phase 9 questions are closed.
+- **Integration / Scout / FTR test updates** — out of scope for this plan; unit tests only.
