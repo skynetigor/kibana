@@ -39,7 +39,8 @@ If unsure, prefer the boring match to neighboring code over a novel abstraction.
 | Branch directory home | Synthetic parallel-branch step `state.variables` (Phases 6–7) |
 | Reads | Extract → directory → `readBatch`; LRU; legacy merge if no directory |
 | Pinning | No special `data.set` pin for `variables` on **new** runs |
-| Parallel semantics | Write-local, read-parent, shadow, die-with-branch (Phases 6–7) |
+| Parallel semantics (v1) | Write-local, read-parent, shadow mid-fan-out; **join promote** last-wins onto main |
+| Parallel semantics (v2) | Die-with-branch (no automatic promote) — deferred |
 
 ---
 
@@ -232,28 +233,28 @@ If unsure, prefer the boring match to neighboring code over a novel abstraction.
 
 ---
 
-## Phase 7 — Parallel: branch-scoped variable write/read and strict lexical
+## Phase 7 — Parallel: branch-scoped variable write/read + join promote (v1)
 
-**Goal:** Wire variables to branch synthetics — write-local, read-parent, shadow, die-with-branch.
+**Goal:** Wire variables to branch synthetics — write-local, read-parent, shadow mid-fan-out; on join promote branch directories onto main (last-wins) so post-join visibility matches today’s merge.
 
 **In scope**
 
 - `data.set` in a branch: variable IO ids use branch scope token (`nodeId` + `scopeId`); update **that** synthetic step’s `state.variables` only.
 - Read planning: branch map then main map; shadow semantics.
-- After join: main uses **only** workflow `state.variables` (no merge of branch keys).
-- Update `parallel.test.ts` (and peers) that expected post-join branch var leak.
+- After join (exit-parallel): promote started-branch directories onto workflow `state.variables` (ascending index last-wins; rewrite main-scope IO).
 - Legacy parallel runs without synthetics/directory: keep old merge behavior.
 
 **Out of scope**
 
-- Explicit join-promote feature.
+- Die-with-branch as default (parallel v2).
+- Explicit author-controlled promote mapping.
 - Editor autocomplete isolation (Phase 8).
 - Execution UI (Phase 9).
 
 **Done when**
 
-- Sibling branches isolated; branch reads main; branch cannot mutate main; post-join main does not see branch-only keys.
-- New parallel + `data.set` paths covered by tests.
+- Sibling branches isolated mid-fan-out; branch reads main; branch cannot mutate main until join; post-join main sees promoted branch keys (last-wins).
+- New parallel + `data.set` paths covered by tests; `parallel.test.ts` later-fan-out expectations remain valid.
 
 **Quality bar:** Code **MUST** be clear, reviewable, easy to read/understand, pattern-aligned, and correct — **no mistakes**. **Do not refactor existing code without a real need.** See [Code quality bar](#code-quality-bar-every-phase--non-negotiable).
 
@@ -360,7 +361,7 @@ One phase per commit inside each PR; do not squash away phase boundaries if revi
 
 ## Explicitly deferred
 
-- Join promote of branch variables onto main.
+- Die-with-branch as default (parallel v2); v1 uses join promote.
 - Moving `context.event` / large non-variable payloads to IO.
 - Per-key API “current variables” snapshot (may become Phase 9 if product wants it).
 - Changing foreach synthetic docs into their own variable scope (foreach stays on enclosing scope).

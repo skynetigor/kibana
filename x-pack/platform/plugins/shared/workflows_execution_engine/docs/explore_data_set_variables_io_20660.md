@@ -57,17 +57,18 @@ Every binding is addressed under an **execution scope**. Ids include that scope;
 2. **Read falls through.** In a branch, resolve `variables.<key>` in the branch scope first; if missing, read from **main**. Branch can see main; it cannot change main.
 3. **Siblings are isolated.** Branch A does not see branch B’s keys (no cross-branch fallthrough).
 4. **`foreach` stays in the same scope** (usually main, or whichever scope the loop runs in). Same key across iterations overwrites that scope’s document — intended.
-5. **Branch bindings die with the branch (strict lexical).** After join, main does **not** merge branch `data.set` keys. Later main-scope steps only see main-scope writes (plus whatever an explicit handoff may add later — out of scope for #20660). This **breaks** today’s post-join leak; that is intentional.
+5. **Post-join (current parallel v1):** on join, branch directories are **promoted onto main** (last-wins by ascending branch index), rewriting values under main-scope variable IO. Mid-fan-out stays write-local / read-parent / shadow / sibling-isolated. **Strict die-with-branch** (no automatic promote) is deferred to **parallel v2**.
 
-Mental model: nested lexical scope — **write-local, read-parent; never write-through to parent; no silent promote on join.**
+Mental model for v1: nested lexical scope **during** fan-out; **join promote** restores today’s post-join visibility so later main / later fan-outs see branch keys.
 
-If a branch `data.set`s a key that already exists on main, that **shadows** (decided — not reject): a **branch-local** binding only. In the branch, reads see the branch value. Main’s document is untouched; main (and post-join) still see the main value. Shadow is not “main can read the branch write.”
+If a branch `data.set`s a key that already exists on main, that **shadows** mid-fan-out (branch-local only). On join, the promoted branch value **overwrites** main for that key (last-wins among branches).
 
 ```
 main:     variables.x → id(run, main, x)
-branch-a: write x    → id(run, branch-a, x)   # does not touch main
+branch-a: write x    → id(run, branch-a, x)   # does not touch main yet
 branch-a: read x     → branch-a hit, else main
 branch-b: read x     → branch-b miss → main (not branch-a)
+join:     promote    → main x overwritten from winning branch (index last-wins)
 ```
 
 ## Key directory (decided)
@@ -89,14 +90,14 @@ Today parallel has **no** per-branch container step execution (only `ParallelSte
 
 - Create/start when the branch starts (`startStep` on an enter-parallel-branch-style node, or equivalent).
 - Own `state.variables` updated only by that branch’s `data.set`s → no sibling write contention.
-- Lifecycle follows the branch (strict lexical: after join, main ignores these maps).
+- Lifecycle follows the branch; on join (v1) those maps are promoted onto main.
 - **Implementation work (in scope):** graph node + runtime create/finish with branch lifecycle; wire `data.set` directory updates to that step exec; UI treatment of synthetic rows (foreach-iteration parity). Exact type/node name still a small fork below.
 
 ### Rules
 
 1. Successful `data.set` on main → for each root key, set `workflow.state.variables[name] = ioId(run, main, name)` (add or keep; id unchanged on reassignment).
 2. Successful `data.set` in a branch → set `branchSyntheticStep.state.variables[name] = ioId(run, branch, name)` on **that branch’s** synthetic doc only.
-3. After join, main `variables` uses **only** the workflow map. Synthetic branch maps are not merged onto main.
+3. After join (parallel v1): promote each started branch’s directory onto the workflow map (ascending index last-wins), rewriting values as main-scope variable IO. Parallel v2 will drop automatic promote (die-with-branch).
 4. Read planning: visible entries = current branch synthetic map (if any) then main map; prefer branch ioId if present else main ioId; payloads via `readBatch` / LRU.
 5. Never store values in either map.
 
@@ -145,15 +146,13 @@ Exact encoding (`variable:<…>` vs hashed id, etc.) is an implementation detail
 
 Scope rules (write-local / read-parent / sibling isolation) are decided. These are still open.
 
-### Post-join visibility (decided: strict lexical)
+### Post-join visibility (current parallel v1: join promote; v2: die-with-branch)
 
-**Today:** after a parallel join (and inside a **later** fan-out), main merges branch `data.set` writes — last-wins. Integration tests assert earlier fan-out branch variables stay visible (`parallel.test.ts`). Sibling isolation applies only while concurrent in the **same** fan-out.
+**Today (pre-variable-IO):** after a parallel join (and inside a **later** fan-out), main merges branch `data.set` writes — last-wins. Integration tests assert earlier fan-out branch variables stay visible (`parallel.test.ts`). Sibling isolation applies only while concurrent in the **same** fan-out.
 
-**Call:** branch bindings **die with the branch**. No automatic merge onto main after join. Only main-scope writes define post-join `variables`. Explicit join promote (if ever needed) is a separate feature, not the default.
+**Call (v1):** keep that post-join visibility. On exit-parallel (after enter finishes the step), promote branch synthetic directories onto main (ascending branch index last-wins; rewrite under main-scope IO). Mid-fan-out stays scoped.
 
-**Why (how engines usually do this):** during parallel, locals are per-branch; when the branch ends they are discarded; the parent only gets values via **explicit handoff** (return / output mapping / result path). Silent “every branch `set` becomes global `variables`” is the shared-mutable-global footgun (Camunda execution-local + mappings, Step Functions Parallel → outputs array, Temporal parent assigns from results, Airflow/Argo pull by reference).
-
-**Cost:** update `parallel.test.ts` and any product expectation of post-join branch var leak. Dual-read may preserve old merge behavior for legacy runs only.
+**Call (parallel v2):** switch to **die-with-branch** (no automatic promote). Engines usually discard branch locals unless the author maps outputs explicitly; that model lands with v2, not as a silent break of current parallel.
 
 ### Other real gaps
 

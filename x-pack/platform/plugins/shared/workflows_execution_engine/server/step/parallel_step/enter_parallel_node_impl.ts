@@ -918,6 +918,8 @@ export class EnterParallelNodeImpl implements NodeImplementation, CancellableNod
   }
 
   private async finish(branches: ParallelBranchState[]): Promise<void> {
+    // Aggregate + terminal step write. Branch-variable join promote runs on the
+    // exit-parallel node (same stepExecutionId / state) before the cursor advances.
     await this.aggregateBranchResults(branches);
   }
 
