@@ -56,8 +56,13 @@ export class DataSetStepImpl extends BaseAtomicNodeImplementation<DataSetStep> {
 
       this.workflowLogger.logDebug(`Set ${variableCount} variable(s)`);
 
-      // Variables are stored as step output and will be retrieved by context manager
-      // when building context for subsequent steps
+      // Per-key variable IO + directory (bindings). Step output dual write stays on finishStep.
+      // Pass this step's stack frames — not the shared workflow cursor — so parallel
+      // branch writes land on the correct synthetic directory under concurrent fan-out.
+      this.workflowExecutionRuntime.writeScopedVariables(
+        variables,
+        this.stepExecutionRuntime.scopeStack.stackFrames
+      );
       return { input, output: variables, error: undefined };
     } catch (err) {
       const error = ExecutionError.fromError(err).toSerializableObject();
