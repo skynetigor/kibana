@@ -24,14 +24,14 @@ export interface StepIoRef {
   /** Accessibility id (step + parallel lineage); service composes the LRU key with `type`. */
   contextId: string;
 
-  /** IO type (input, output, or error). */
-  type: 'input' | 'output';
+  /** IO type (input, output, or variable). */
+  type: 'input' | 'output' | 'variable';
 }
 
 export interface StepIoWriteArgs {
   executionId: string;
   contextId: string;
-  type: 'input' | 'output';
+  type: 'input' | 'output' | 'variable';
   value: JsonValue | null;
   sizeBytes?: number;
 }
@@ -77,7 +77,7 @@ const MAX_BULK_BYTES = 80 * 1024 * 1024;
 
 /** Composes the opaque LRU key from IO type and accessibility context id. */
 export const composeStepIoCacheKey = (
-  type: 'input' | 'output' | 'error',
+  type: 'input' | 'output' | 'variable' | 'error',
   contextId: string
 ): string => `${type}:${contextId}`;
 

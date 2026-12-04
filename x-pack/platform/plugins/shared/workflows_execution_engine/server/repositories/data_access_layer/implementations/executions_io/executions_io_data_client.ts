@@ -455,6 +455,7 @@ function sourceIncludesFor(
       ...(valueFields.length > 0 ? valueFields.map((field) => `${base}.${field}`) : [base])
     );
   }
+  // Variable docs never lived on legacy execution documents.
   return includes;
 }
 
@@ -463,6 +464,9 @@ function readLegacyIo(
   source: LegacyExecutionIoSource,
   type: ExecutionIoType
 ): EsExecutionIo['value'] | undefined {
+  if (type === 'variable') {
+    return undefined;
+  }
   if (isWorkflowIndex(index)) {
     return type === 'input' ? source.context?.inputs : source.context?.output;
   }
