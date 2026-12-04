@@ -2427,6 +2427,78 @@ describe('WorkflowContextManager', () => {
       );
       expect(underTest.getVariables()).toEqual({ channel: '#general', unused: true });
     });
+
+    it('on resume prefers directory variable IO over stale data.set step outputs', async () => {
+      const workflowExecutionGraph = WorkflowGraph.fromWorkflowDefinition(workflow);
+      const node = workflowExecutionGraph
+        .getAllNodes()
+        .find((candidate) => candidate.stepId === 'consumer');
+      expect(node).toBeDefined();
+
+      const stepIoService = {
+        readBatch: jest.fn(async (refs: readonly StepIoRef[]) => {
+          const values = new Map<string, unknown>();
+          for (const ref of refs) {
+            if (ref.type === 'variable' && ref.executionId === channelStorageId) {
+              values.set(executionIoId('variable', channelStorageId), '#from-directory');
+            }
+            if (ref.type === 'output' && ref.executionId === 'exec-set-stale') {
+              values.set(executionIoId('output', 'exec-set-stale'), {
+                channel: '#from-data-set-merge',
+              });
+            }
+          }
+          return values;
+        }),
+      } as unknown as StepIoService;
+
+      const getDataSetStepExecutions = jest
+        .fn()
+        .mockReturnValue([
+          { id: 'exec-set-stale', stepId: 'set_channel', scopeStack: [], stepType: 'data.set' },
+        ]);
+
+      const workflowExecutionState = {
+        getWorkflowExecution: jest.fn().mockReturnValue({
+          id: 'exec-1',
+          workflowId: 'wf-1',
+          spaceId: 'default',
+          createdAt: '2023-01-01T00:00:00.000Z',
+          startedAt: '2023-01-01T00:00:00.000Z',
+          workflowDefinition: workflow,
+          scopeStack: [],
+          state: {
+            variables: {
+              channel: channelIoId,
+            },
+          },
+        }),
+        getDataSetStepExecutions,
+        getDataSetStepExecutionCount: jest.fn().mockReturnValue(1),
+        getLatestStepExecution: jest.fn().mockReturnValue(undefined),
+      } as unknown as WorkflowExecutionState;
+
+      const underTest = new WorkflowContextManager({
+        templateEngine: new WorkflowTemplatingEngine(),
+        node: node as AtomicGraphNode,
+        stackFrames: [],
+        workflowExecutionGraph,
+        workflowExecutionState,
+        stepIoService,
+        esClient: {} as any,
+        dependencies,
+        fakeRequest: {} as KibanaRequest,
+        coreStart: {} as CoreStart,
+      });
+
+      await underTest.prepareContext();
+
+      expect(getDataSetStepExecutions).not.toHaveBeenCalled();
+      expect(underTest.getVariables()).toEqual({ channel: '#from-directory' });
+      expect(underTest.renderValueAccordingToContext('{{ variables.channel }}')).toBe(
+        '#from-directory'
+      );
+    });
   });
 
   describe('prepareContext', () => {
