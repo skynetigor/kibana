@@ -5,6 +5,9 @@
  * 2.0.
  */
 
+import { parseExecutionIoId, parseVariableStorageId } from '@kbn/workflows/server';
+import type { VariablesReference } from './extract_referenced_step_ids';
+
 /** Main-scope (or branch) map of variable name → executions IO document id. */
 export type WorkflowVariableDirectory = Record<string, string>;
 
@@ -26,6 +29,63 @@ export function upsertVariableDirectoryEntries(
 /** True when the execution carries a variable directory (new-path runs). */
 export function hasVariableDirectory(
   state: { variables?: WorkflowVariableDirectory } | undefined
-): boolean {
+): state is { variables: WorkflowVariableDirectory } {
   return state?.variables !== undefined;
+}
+
+/**
+ * Builds a Step IO read ref from a directory ioId (`variable:…`).
+ * Returns undefined when the id is not a parseable variable document id.
+ */
+export function variableStepIoRefFromDirectoryId(ioId: string):
+  | {
+      executionId: string;
+      contextId: string;
+      type: 'variable';
+    }
+  | undefined {
+  const parsed = parseExecutionIoId(ioId);
+  if (!parsed || parsed.type !== 'variable') {
+    return undefined;
+  }
+  const storage = parseVariableStorageId(parsed.executionId);
+  if (!storage) {
+    return undefined;
+  }
+  return {
+    executionId: parsed.executionId,
+    contextId: `${storage.scope}:${storage.name}`,
+    type: 'variable',
+  };
+}
+
+/** Names to fetch for a variables reference against a directory. */
+export function variableNamesForReference(
+  reference: VariablesReference,
+  directory: WorkflowVariableDirectory
+): string[] {
+  if (reference === false) {
+    return [];
+  }
+  if ('all' in reference) {
+    return Object.keys(directory);
+  }
+  return [...reference.keys].filter((name) => directory[name] !== undefined);
+}
+
+/** Unions two variables references; either side requesting all wins. */
+export function combineVariablesReferences(
+  a: VariablesReference,
+  b: VariablesReference | undefined
+): VariablesReference {
+  if (b === undefined || b === false) {
+    return a;
+  }
+  if (a === false) {
+    return b;
+  }
+  if ('all' in a || 'all' in b) {
+    return { all: true };
+  }
+  return { keys: new Set([...a.keys, ...b.keys]) };
 }

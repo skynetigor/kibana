@@ -6,8 +6,16 @@
  */
 
 import {
+  buildVariableStorageId,
+  MAIN_VARIABLE_SCOPE,
+  variableExecutionIoId,
+} from '@kbn/workflows/server';
+import {
+  combineVariablesReferences,
   hasVariableDirectory,
   upsertVariableDirectoryEntries,
+  variableNamesForReference,
+  variableStepIoRefFromDirectoryId,
 } from '../workflow_variable_directory';
 
 describe('workflow variable directory', () => {
@@ -53,5 +61,48 @@ describe('workflow variable directory', () => {
     expect(hasVariableDirectory({ variables: { userId: 'variable:run-1:main:userId' } })).toBe(
       true
     );
+  });
+
+  it('builds a variable Step IO ref from a directory id', () => {
+    const ioId = variableExecutionIoId({
+      workflowExecutionId: 'run-1',
+      scope: MAIN_VARIABLE_SCOPE,
+      name: 'userId',
+    });
+    expect(variableStepIoRefFromDirectoryId(ioId)).toEqual({
+      executionId: buildVariableStorageId({
+        workflowExecutionId: 'run-1',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'userId',
+      }),
+      contextId: `${MAIN_VARIABLE_SCOPE}:userId`,
+      type: 'variable',
+    });
+    expect(variableStepIoRefFromDirectoryId('output:step-1')).toBeUndefined();
+  });
+
+  it('selects directory names for a variables reference', () => {
+    const directory = {
+      userId: 'variable:run-1:main:userId',
+      count: 'variable:run-1:main:count',
+    };
+    expect(variableNamesForReference(false, directory)).toEqual([]);
+    expect(variableNamesForReference({ all: true }, directory).sort()).toEqual(['count', 'userId']);
+    expect(variableNamesForReference({ keys: new Set(['userId', 'missing']) }, directory)).toEqual([
+      'userId',
+    ]);
+  });
+
+  it('combines variables references with all winning over keys', () => {
+    expect(combineVariablesReferences(false, undefined)).toBe(false);
+    expect(combineVariablesReferences(false, { keys: new Set(['a']) })).toEqual({
+      keys: new Set(['a']),
+    });
+    expect(combineVariablesReferences({ keys: new Set(['a']) }, { keys: new Set(['b']) })).toEqual({
+      keys: new Set(['a', 'b']),
+    });
+    expect(combineVariablesReferences({ keys: new Set(['a']) }, { all: true })).toEqual({
+      all: true,
+    });
   });
 });

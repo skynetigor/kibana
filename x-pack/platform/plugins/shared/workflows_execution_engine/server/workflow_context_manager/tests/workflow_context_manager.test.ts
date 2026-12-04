@@ -16,11 +16,16 @@ import type {
 } from '@kbn/workflows';
 import type { AtomicGraphNode } from '@kbn/workflows/graph';
 import { WorkflowGraph } from '@kbn/workflows/graph';
-import { executionIoId } from '@kbn/workflows/server';
+import {
+  buildVariableStorageId,
+  executionIoId,
+  MAIN_VARIABLE_SCOPE,
+  variableExecutionIoId,
+} from '@kbn/workflows/server';
 import { mockContextDependencies } from '../../execution_functions/__mock__/context_dependencies';
 import { callKibanaApi } from '../../lib/call_kibana_api';
 import { WorkflowTemplatingEngine } from '../../templating_engine';
-import type { StepIoService } from '../step_io_service';
+import type { StepIoRef, StepIoService } from '../step_io_service';
 import { WorkflowContextManager } from '../workflow_context_manager';
 import type { WorkflowExecutionState } from '../workflow_execution_state';
 
@@ -2224,6 +2229,203 @@ describe('WorkflowContextManager', () => {
         contextVar1: 'value1',
         contextVar2: 'value2',
       });
+    });
+  });
+
+  describe('variables from directory', () => {
+    const workflow: WorkflowYaml = {
+      name: 'Directory Variables Workflow',
+      version: '1',
+      description: 'Reads variables via the execution directory',
+      enabled: true,
+      consts: {},
+      triggers: [],
+      steps: [
+        {
+          name: 'consumer',
+          type: 'console',
+          with: { message: '{{ variables.channel }}' },
+        } as ConnectorStep,
+      ],
+    };
+
+    const channelIoId = variableExecutionIoId({
+      workflowExecutionId: 'exec-1',
+      scope: MAIN_VARIABLE_SCOPE,
+      name: 'channel',
+    });
+    const unusedIoId = variableExecutionIoId({
+      workflowExecutionId: 'exec-1',
+      scope: MAIN_VARIABLE_SCOPE,
+      name: 'unused',
+    });
+    const channelStorageId = buildVariableStorageId({
+      workflowExecutionId: 'exec-1',
+      scope: MAIN_VARIABLE_SCOPE,
+      name: 'channel',
+    });
+
+    it('fetches only the referenced variable IO docs and builds variables from the batch', async () => {
+      const workflowExecutionGraph = WorkflowGraph.fromWorkflowDefinition(workflow);
+      const node = workflowExecutionGraph
+        .getAllNodes()
+        .find((candidate) => candidate.stepId === 'consumer');
+      expect(node).toBeDefined();
+
+      const stepIoService = {
+        readBatch: jest.fn(async (refs: readonly StepIoRef[]) => {
+          const values = new Map<string, unknown>();
+          for (const ref of refs) {
+            if (ref.type === 'variable' && ref.executionId === channelStorageId) {
+              values.set(executionIoId('variable', channelStorageId), '#general');
+            }
+          }
+          return values;
+        }),
+      } as unknown as StepIoService;
+
+      const getDataSetStepExecutions = jest.fn().mockReturnValue([
+        { id: 'exec-set-1', stepId: 'set_many', scopeStack: [], stepType: 'data.set' },
+        { id: 'exec-set-2', stepId: 'set_more', scopeStack: [], stepType: 'data.set' },
+      ]);
+
+      const workflowExecutionState = {
+        getWorkflowExecution: jest.fn().mockReturnValue({
+          id: 'exec-1',
+          workflowId: 'wf-1',
+          spaceId: 'default',
+          createdAt: '2023-01-01T00:00:00.000Z',
+          startedAt: '2023-01-01T00:00:00.000Z',
+          workflowDefinition: workflow,
+          scopeStack: [],
+          state: {
+            variables: {
+              channel: channelIoId,
+              unused: unusedIoId,
+            },
+          },
+        }),
+        getDataSetStepExecutions,
+        getDataSetStepExecutionCount: jest.fn().mockReturnValue(2),
+        getLatestStepExecution: jest.fn().mockReturnValue(undefined),
+      } as unknown as WorkflowExecutionState;
+
+      const underTest = new WorkflowContextManager({
+        templateEngine: new WorkflowTemplatingEngine(),
+        node: node as AtomicGraphNode,
+        stackFrames: [],
+        workflowExecutionGraph,
+        workflowExecutionState,
+        stepIoService,
+        esClient: {} as any,
+        dependencies,
+        fakeRequest: {} as KibanaRequest,
+        coreStart: {} as CoreStart,
+      });
+
+      await underTest.prepareContext();
+
+      expect(stepIoService.readBatch).toHaveBeenCalledWith([
+        {
+          executionId: channelStorageId,
+          contextId: `${MAIN_VARIABLE_SCOPE}:channel`,
+          type: 'variable',
+        },
+      ]);
+      expect(getDataSetStepExecutions).not.toHaveBeenCalled();
+      expect(underTest.getVariables()).toEqual({ channel: '#general' });
+      expect(underTest.renderValueAccordingToContext('{{ variables.channel }}')).toBe('#general');
+    });
+
+    it('loads every directory key for bare variables access', async () => {
+      const bareWorkflow: WorkflowYaml = {
+        ...workflow,
+        steps: [
+          {
+            name: 'consumer',
+            type: 'console',
+            with: { message: '{{ variables }}' },
+          } as ConnectorStep,
+        ],
+      };
+      const workflowExecutionGraph = WorkflowGraph.fromWorkflowDefinition(bareWorkflow);
+      const node = workflowExecutionGraph
+        .getAllNodes()
+        .find((candidate) => candidate.stepId === 'consumer');
+      expect(node).toBeDefined();
+
+      const unusedStorageId = buildVariableStorageId({
+        workflowExecutionId: 'exec-1',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'unused',
+      });
+
+      const stepIoService = {
+        readBatch: jest.fn(async (refs: readonly StepIoRef[]) => {
+          const values = new Map<string, unknown>();
+          for (const ref of refs) {
+            if (ref.executionId === channelStorageId) {
+              values.set(executionIoId('variable', channelStorageId), '#general');
+            }
+            if (ref.executionId === unusedStorageId) {
+              values.set(executionIoId('variable', unusedStorageId), true);
+            }
+          }
+          return values;
+        }),
+      } as unknown as StepIoService;
+
+      const workflowExecutionState = {
+        getWorkflowExecution: jest.fn().mockReturnValue({
+          id: 'exec-1',
+          workflowId: 'wf-1',
+          spaceId: 'default',
+          createdAt: '2023-01-01T00:00:00.000Z',
+          startedAt: '2023-01-01T00:00:00.000Z',
+          workflowDefinition: bareWorkflow,
+          scopeStack: [],
+          state: {
+            variables: {
+              channel: channelIoId,
+              unused: unusedIoId,
+            },
+          },
+        }),
+        getDataSetStepExecutions: jest.fn().mockReturnValue([]),
+        getDataSetStepExecutionCount: jest.fn().mockReturnValue(0),
+        getLatestStepExecution: jest.fn().mockReturnValue(undefined),
+      } as unknown as WorkflowExecutionState;
+
+      const underTest = new WorkflowContextManager({
+        templateEngine: new WorkflowTemplatingEngine(),
+        node: node as AtomicGraphNode,
+        stackFrames: [],
+        workflowExecutionGraph,
+        workflowExecutionState,
+        stepIoService,
+        esClient: {} as any,
+        dependencies,
+        fakeRequest: {} as KibanaRequest,
+        coreStart: {} as CoreStart,
+      });
+
+      await underTest.prepareContext();
+
+      expect(stepIoService.readBatch).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          {
+            executionId: channelStorageId,
+            contextId: `${MAIN_VARIABLE_SCOPE}:channel`,
+            type: 'variable',
+          },
+          {
+            executionId: unusedStorageId,
+            contextId: `${MAIN_VARIABLE_SCOPE}:unused`,
+            type: 'variable',
+          },
+        ])
+      );
+      expect(underTest.getVariables()).toEqual({ channel: '#general', unused: true });
     });
   });
 

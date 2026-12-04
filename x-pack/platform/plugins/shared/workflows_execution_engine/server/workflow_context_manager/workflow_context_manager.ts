@@ -34,6 +34,13 @@ import type { StepExecutionMetadata, WorkflowExecutionState } from './workflow_e
 import type { RuntimeGraphView } from './workflow_runtime_graph';
 import { WorkflowScopeStack } from './workflow_scope_stack';
 import {
+  combineVariablesReferences,
+  hasVariableDirectory,
+  variableNamesForReference,
+  variableStepIoRefFromDirectoryId,
+  type WorkflowVariableDirectory,
+} from './workflow_variable_directory';
+import {
   callKibanaApi,
   type CallKibanaApiParams,
   type CallKibanaApiResult,
@@ -65,8 +72,8 @@ const toStepIoRef = (
  *    A step contributes its input, its output, or both, matching the template.
  *    Falls back to every predecessor output only when step analysis is ambiguous (`steps === null`).
  *    A node with no step references needs none, so nothing is fetched for it.
- * 2. All `data.set` executions — needed by `getVariables`, only when a context
- *    path reads `variables`.
+ * 2. Variable bindings when a context path reads `variables`: directory entries
+ *    (new runs) or every `data.set` output (legacy runs without a directory).
  * 3. Steps named by `condition`, when a handler evaluates that string on this node.
  * 4. The loop document a foreach field names. `foreach.item` is the closest iteration
  *    input, `foreach.items` is the closest foreach input, and `steps.<id>.item` or
@@ -114,12 +121,24 @@ export function resolveRehydrationTargets(
   if (nodeRefs.steps) addSteps(nodeRefs.steps);
   if (conditionRefs?.steps) addSteps(conditionRefs.steps);
 
-  // `getVariables()` reads every `data.set` output, so those must be resident when the
-  // node or the handler condition can read `variables`. Skipping them otherwise avoids
-  // re-fetching (and thrashing the LRU with) a potentially huge set of outputs on every node run.
-  if (nodeRefs.variables || conditionRefs?.variables) {
-    for (const step of state.getDataSetStepExecutions()) {
-      addRef(step, 'output');
+  // `getVariables()` needs the bindings this node reads. New runs use the directory and
+  // only the named (or all) variable IO docs. Legacy runs without a directory still load
+  // every `data.set` output for the merge path.
+  const variablesRef = combineVariablesReferences(nodeRefs.variables, conditionRefs?.variables);
+  if (variablesRef) {
+    const workflowState = state.getWorkflowExecution().state;
+    if (hasVariableDirectory(workflowState)) {
+      const { variables: directory } = workflowState;
+      for (const name of variableNamesForReference(variablesRef, directory)) {
+        const ref = variableStepIoRefFromDirectoryId(directory[name]);
+        if (ref) {
+          refs.set(executionIoId('variable', ref.executionId), ref);
+        }
+      }
+    } else {
+      for (const step of state.getDataSetStepExecutions()) {
+        addRef(step, 'output');
+      }
     }
   }
 
@@ -415,15 +434,19 @@ export class WorkflowContextManager {
   }
 
   /**
-   * Aggregates outputs from all `data.set` step executions in execution order.
-   * Outputs are read from the batch captured for this snapshot.
-   * The aggregate is memoised per instance and recomputed when a data.set execution
-   * is added, so repeated `getContext()` calls within a step do not re-scan every
-   * data.set execution.
+   * Resolves `variables` for the current snapshot.
+   * New runs build from variable IO via the execution directory; legacy runs merge
+   * `data.set` outputs. Memoised per directory signature or data.set count.
    */
   public getVariables(): Record<string, unknown> {
     const { workflowExecutionState: state } = this;
-    const version = String(state.getDataSetStepExecutionCount());
+    const workflowState = state.getWorkflowExecution().state;
+    const version = hasVariableDirectory(workflowState)
+      ? `dir:${Object.entries(workflowState.variables)
+          .map(([name, ioId]) => `${name}=${ioId}`)
+          .sort()
+          .join(',')}`
+      : String(state.getDataSetStepExecutionCount());
     if (this.variablesCache?.version !== version) {
       this.variablesCache = { version, value: this.computeVariables() };
     }
@@ -431,6 +454,35 @@ export class WorkflowContextManager {
   }
 
   private computeVariables(): Record<string, unknown> {
+    const workflowState = this.workflowExecutionState.getWorkflowExecution().state;
+    if (hasVariableDirectory(workflowState)) {
+      return this.computeVariablesFromDirectory(workflowState.variables);
+    }
+    return this.computeVariablesFromDataSetOutputs();
+  }
+
+  /** Builds `variables` from directory entries present in the current IO batch. */
+  private computeVariablesFromDirectory(
+    directory: WorkflowVariableDirectory
+  ): Record<string, unknown> {
+    const result: Record<string, unknown> = {};
+    const batch = this.outputBatch;
+    if (!batch) {
+      return result;
+    }
+    for (const [name, ioId] of Object.entries(directory)) {
+      if (batch.has(ioId)) {
+        result[name] = batch.get(ioId);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Legacy path: aggregates outputs from all `data.set` step executions in execution order.
+   * Outputs are read from the batch captured for this snapshot.
+   */
+  private computeVariablesFromDataSetOutputs(): Record<string, unknown> {
     const result: Record<string, unknown> = {};
     const readerBranchScopes = getParallelBranchScopes(this.stackFrames);
     const dataSetSteps = this.workflowExecutionState.getDataSetStepExecutions().filter((step) => {
