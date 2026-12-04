@@ -14,20 +14,14 @@ import type {
 } from '@kbn/workflows';
 import { ExecutionStatus } from '@kbn/workflows';
 import type { GraphNodeUnion } from '@kbn/workflows/graph';
-import {
-  ExecutionError,
-  MAIN_VARIABLE_SCOPE,
-  buildVariableStorageId,
-  executionIoId,
-} from '@kbn/workflows/server';
+import { ExecutionError, executionIoId } from '@kbn/workflows/server';
 import { buildStepIoContextId } from './parallel_branch_scope';
 import type { StepIoBatchValue, StepIoService } from './step_io_service';
 import type { WorkflowContextManager } from './workflow_context_manager';
 import type { WorkflowExecutionState } from './workflow_execution_state';
-import { upsertVariableDirectoryEntries } from './workflow_variable_directory';
 import type { RuntimeGraphView } from './workflow_runtime_graph';
 import { WorkflowScopeStack } from './workflow_scope_stack';
-import { STEP_SIZE_LIMIT_EXCEEDED, safeOutputSize, toExecutionError } from '../step/errors';
+import { STEP_SIZE_LIMIT_EXCEEDED, toExecutionError } from '../step/errors';
 import { extractConnectorId, extractTokenUsage, parseDuration, renderDuration } from '../utils';
 
 import type { IWorkflowEventLogger } from '../workflow_event_logger';
@@ -237,38 +231,6 @@ export class StepExecutionRuntime {
     this.setCurrentStepState({
       ...(this.getCurrentStepState() ?? {}),
       [INPUT_RECORDED_STATE_KEY]: true,
-    });
-  }
-
-  /**
-   * Writes each root key as a main-scope variable IO document and updates
-   * `workflowExecution.state.variables`. Does not replace the step output dual write.
-   */
-  public writeMainScopeVariables(variables: Record<string, unknown>): void {
-    const workflowExecution = this.workflowExecutionState.getWorkflowExecution();
-    const entries: Array<{ name: string; ioId: string }> = [];
-
-    for (const [name, value] of Object.entries(variables)) {
-      const storageId = buildVariableStorageId({
-        workflowExecutionId: workflowExecution.id,
-        scope: MAIN_VARIABLE_SCOPE,
-        name,
-      });
-      const doc = this.stepIoService.write({
-        executionId: storageId,
-        contextId: `${MAIN_VARIABLE_SCOPE}:${name}`,
-        type: 'variable',
-        value: value as JsonValue,
-        sizeBytes: safeOutputSize(value) ?? undefined,
-      });
-      entries.push({ name, ioId: doc.id });
-    }
-
-    this.workflowExecutionState.updateWorkflowExecution({
-      state: {
-        ...workflowExecution.state,
-        variables: upsertVariableDirectoryEntries(workflowExecution.state?.variables, entries),
-      },
     });
   }
 

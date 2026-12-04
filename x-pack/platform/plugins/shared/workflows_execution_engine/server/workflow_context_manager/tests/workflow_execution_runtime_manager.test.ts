@@ -13,6 +13,7 @@ import * as apmUtils from '@kbn/apm-utils';
 import type { CoreStart } from '@kbn/core/server';
 import { analyticsServiceMock } from '@kbn/core/server/mocks';
 import { loggerMock } from '@kbn/logging-mocks';
+import type { JsonValue } from '@kbn/utility-types';
 import type {
   EsWorkflowExecution,
   EsWorkflowStepExecution,
@@ -22,6 +23,12 @@ import type {
 } from '@kbn/workflows';
 import { ExecutionStatus, TerminalExecutionStatuses } from '@kbn/workflows';
 import type { GraphNodeUnion } from '@kbn/workflows/graph';
+import {
+  buildVariableStorageId,
+  executionIoId,
+  MAIN_VARIABLE_SCOPE,
+  variableExecutionIoId,
+} from '@kbn/workflows/server';
 import type { WorkflowYaml } from '@kbn/workflows/spec/schema';
 import { WorkflowExecutionTelemetryEventTypes } from '../../lib/telemetry/events/workflows_execution/types';
 import { WorkflowExecutionTelemetryClient } from '../../lib/telemetry/workflow_execution_telemetry_client';
@@ -31,11 +38,39 @@ import {
   createWorkflowExecutionCursorTestHarness,
   type WorkflowExecutionCursorTestHarness,
 } from '../mocks/workflow_execution_cursor.mock';
-import type { StepIoService } from '../step_io_service';
+import type { StepIoRef, StepIoService, StepIoWriteArgs } from '../step_io_service';
 import type { ContextDependencies } from '../types';
 import { WorkflowExecutionRuntimeManager } from '../workflow_execution_runtime_manager';
 import type { WorkflowExecutionState } from '../workflow_execution_state';
 import type { WorkflowRuntimeGraph } from '../workflow_runtime_graph';
+
+/** Minimal Step IO double with variable write/read for directory tests. */
+function createVariableAwareStepIoService(): StepIoService {
+  const variables = new Map<string, JsonValue | null>();
+  const write = (args: StepIoWriteArgs) => {
+    if (args.type === 'variable') {
+      variables.set(args.executionId, args.value);
+    }
+    return {
+      id: executionIoId(args.type, args.executionId),
+      size: args.sizeBytes,
+    };
+  };
+  return {
+    write: jest.fn(write),
+    readBatch: jest.fn(async (refs: readonly StepIoRef[]) => {
+      const values = new Map<string, unknown>();
+      for (const { executionId, type } of refs) {
+        if (type === 'variable' && variables.has(executionId)) {
+          values.set(executionIoId(type, executionId), variables.get(executionId));
+        }
+      }
+      return values;
+    }),
+    getOutputSizeStats: jest.fn().mockReturnValue({ totalBytes: 0, stepCount: 0 }),
+    flush: jest.fn().mockResolvedValue(undefined),
+  } as unknown as StepIoService;
+}
 
 jest.mock('../build_workflow_context', () => {
   return {
@@ -946,6 +981,155 @@ describe('WorkflowExecutionRuntimeManager', () => {
           output: { result: 'done' },
         },
       });
+    });
+  });
+
+  describe('writeMainScopeVariables', () => {
+    const installWorkflowState = () => {
+      (workflowExecutionState.updateWorkflowExecution as jest.Mock).mockImplementation(
+        (update: { state?: EsWorkflowExecution['state'] }) => {
+          workflowExecution = {
+            ...workflowExecution,
+            state: {
+              ...workflowExecution.state,
+              ...update.state,
+            },
+          };
+          (workflowExecutionState.getWorkflowExecution as jest.Mock).mockReturnValue(
+            workflowExecution
+          );
+        }
+      );
+    };
+
+    beforeEach(() => {
+      stepIoService = createVariableAwareStepIoService();
+      underTest = new WorkflowExecutionRuntimeManager({
+        workflowExecution,
+        workflowExecutionCursor,
+        workflowLogger,
+        workflowExecutionState,
+        stepIoService,
+        coreStart: fakeCoreStart as CoreStart,
+        dependencies: fakeContextDependencies,
+      });
+    });
+
+    it('writes each key as variable IO and updates the workflow directory', async () => {
+      installWorkflowState();
+      underTest.writeMainScopeVariables({ userId: 'alice', count: 2 });
+
+      const userStorageId = buildVariableStorageId({
+        workflowExecutionId: 'testWorkflowExecutionid',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'userId',
+      });
+      const countStorageId = buildVariableStorageId({
+        workflowExecutionId: 'testWorkflowExecutionid',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'count',
+      });
+      expect(stepIoService.write).toHaveBeenCalledWith(
+        expect.objectContaining({
+          executionId: userStorageId,
+          type: 'variable',
+          value: 'alice',
+        })
+      );
+      expect(stepIoService.write).toHaveBeenCalledWith(
+        expect.objectContaining({
+          executionId: countStorageId,
+          type: 'variable',
+          value: 2,
+        })
+      );
+      expect(workflowExecutionState.updateWorkflowExecution).toHaveBeenCalledWith({
+        state: {
+          variables: {
+            userId: variableExecutionIoId({
+              workflowExecutionId: 'testWorkflowExecutionid',
+              scope: MAIN_VARIABLE_SCOPE,
+              name: 'userId',
+            }),
+            count: variableExecutionIoId({
+              workflowExecutionId: 'testWorkflowExecutionid',
+              scope: MAIN_VARIABLE_SCOPE,
+              name: 'count',
+            }),
+          },
+        },
+      });
+
+      const batch = await stepIoService.readBatch([
+        {
+          executionId: userStorageId,
+          contextId: `${MAIN_VARIABLE_SCOPE}:userId`,
+          type: 'variable',
+        },
+        {
+          executionId: countStorageId,
+          contextId: `${MAIN_VARIABLE_SCOPE}:count`,
+          type: 'variable',
+        },
+      ]);
+      expect(batch.get(executionIoId('variable', userStorageId))).toBe('alice');
+      expect(batch.get(executionIoId('variable', countStorageId))).toBe(2);
+    });
+
+    it('overwrites the same variable IO id on reassignment and keeps the directory entry', async () => {
+      installWorkflowState();
+      underTest.writeMainScopeVariables({ count: 1 });
+      underTest.writeMainScopeVariables({ count: 99 });
+
+      const countStorageId = buildVariableStorageId({
+        workflowExecutionId: 'testWorkflowExecutionid',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'count',
+      });
+      const countIoId = variableExecutionIoId({
+        workflowExecutionId: 'testWorkflowExecutionid',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'count',
+      });
+
+      expect(stepIoService.write).toHaveBeenCalledTimes(2);
+      expect(workflowExecution.state?.variables).toEqual({ count: countIoId });
+
+      const batch = await stepIoService.readBatch([
+        {
+          executionId: countStorageId,
+          contextId: `${MAIN_VARIABLE_SCOPE}:count`,
+          type: 'variable',
+        },
+      ]);
+      expect(batch.get(executionIoId('variable', countStorageId))).toBe(99);
+    });
+
+    it('keeps one directory entry per key across repeated foreach-style overwrites', async () => {
+      installWorkflowState();
+      underTest.writeMainScopeVariables({ item: 'a', index: 0 });
+      underTest.writeMainScopeVariables({ item: 'b', index: 1 });
+      underTest.writeMainScopeVariables({ item: 'c', index: 2 });
+
+      expect(Object.keys(workflowExecution.state?.variables ?? {}).sort()).toEqual([
+        'index',
+        'item',
+      ]);
+      expect(stepIoService.write).toHaveBeenCalledTimes(6);
+
+      const itemStorageId = buildVariableStorageId({
+        workflowExecutionId: 'testWorkflowExecutionid',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'item',
+      });
+      const batch = await stepIoService.readBatch([
+        {
+          executionId: itemStorageId,
+          contextId: `${MAIN_VARIABLE_SCOPE}:item`,
+          type: 'variable',
+        },
+      ]);
+      expect(batch.get(executionIoId('variable', itemStorageId))).toBe('c');
     });
   });
 

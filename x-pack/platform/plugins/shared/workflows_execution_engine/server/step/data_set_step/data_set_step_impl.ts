@@ -56,8 +56,8 @@ export class DataSetStepImpl extends BaseAtomicNodeImplementation<DataSetStep> {
 
       this.workflowLogger.logDebug(`Set ${variableCount} variable(s)`);
 
-      // Per-key variable IO + directory (bindings) and step output (history/UI).
-      this.stepExecutionRuntime.writeMainScopeVariables(variables);
+      // Per-key variable IO + directory (bindings). Step output dual write stays on finishStep.
+      this.workflowExecutionRuntime.writeMainScopeVariables(variables);
       return { input, output: variables, error: undefined };
     } catch (err) {
       const error = ExecutionError.fromError(err).toSerializableObject();

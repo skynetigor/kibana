@@ -46,7 +46,6 @@ describe('DataSetStepImpl', () => {
       finishStep: jest.fn().mockResolvedValue(undefined),
       failStep: jest.fn().mockResolvedValue(undefined),
       setInput: jest.fn().mockResolvedValue(undefined),
-      writeMainScopeVariables: jest.fn(),
       getCurrentStepState: jest.fn(),
       setCurrentStepState: jest.fn().mockResolvedValue(undefined),
       stepExecutionId: 'test-step-exec-id',
@@ -57,6 +56,7 @@ describe('DataSetStepImpl', () => {
 
     mockWorkflowRuntime = {
       navigateToNextNode: jest.fn(),
+      writeMainScopeVariables: jest.fn(),
     } as any;
 
     mockWorkflowLogger = {
@@ -133,7 +133,7 @@ describe('DataSetStepImpl', () => {
         email: 'user@example.com',
         is_active: true,
       };
-      expect(mockStepExecutionRuntime.writeMainScopeVariables).toHaveBeenCalledWith(expected);
+      expect(mockWorkflowRuntime.writeMainScopeVariables).toHaveBeenCalledWith(expected);
       // Dual write: step output remains for history/UI.
       expect(mockStepExecutionRuntime.finishStep).toHaveBeenCalledWith(
         expected,
@@ -320,7 +320,7 @@ describe('DataSetStepImpl', () => {
 
       await dataSetStep.run();
 
-      expect(mockStepExecutionRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
+      expect(mockWorkflowRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
       expect(mockStepExecutionRuntime.failStep).toHaveBeenCalled();
       expect(mockWorkflowLogger.logError).toHaveBeenCalledWith(
         'Failed to set variables: invalid input type',
@@ -333,7 +333,7 @@ describe('DataSetStepImpl', () => {
 
       await dataSetStep.run();
 
-      expect(mockStepExecutionRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
+      expect(mockWorkflowRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
       expect(mockStepExecutionRuntime.failStep).toHaveBeenCalled();
       expect(mockWorkflowLogger.logError).toHaveBeenCalledWith(
         'Failed to set variables: invalid input type',
@@ -346,7 +346,7 @@ describe('DataSetStepImpl', () => {
 
       await dataSetStep.run();
 
-      expect(mockStepExecutionRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
+      expect(mockWorkflowRuntime.writeMainScopeVariables).not.toHaveBeenCalled();
       expect(mockStepExecutionRuntime.failStep).toHaveBeenCalled();
     });
 
