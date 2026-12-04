@@ -18,6 +18,9 @@ export {
   ExecParamsSchema,
   DownloadFileParamsSchema,
   UploadFileParamsSchema,
+  VerifiedSshIdentitySchema,
+  DescribeIdentityParamsSchema,
+  absoluteRemotePath,
 } from './schemas/latest';
 
 export type {
@@ -26,4 +29,6 @@ export type {
   ExecParams,
   DownloadFileParams,
   UploadFileParams,
+  VerifiedSshIdentity,
+  DescribeIdentityParams,
 } from './types/latest';

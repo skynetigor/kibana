@@ -12,7 +12,12 @@ import { AUTH_TYPE, CONNECTOR_ID } from '@kbn/connector-schemas/ssh_host';
 import type { EventEmitter } from 'events';
 import { Client } from 'ssh2';
 import { parseHost, SshHostConnector } from './ssh_host_connector';
-import { resetSshHostSessionsForTests, SSH_SESSION_IDLE_MS } from './ssh_host_session';
+import {
+  resetSshHostSessionsForTests,
+  setSshHostLimitsForTests,
+  SSH_OPERATION_TIMEOUT_MS,
+  SSH_SESSION_IDLE_MS,
+} from './ssh_host_session';
 
 jest.mock('ssh2', () => {
   const { EventEmitter: Emitter } = jest.requireActual('events') as typeof import('events');
@@ -32,6 +37,9 @@ jest.mock('ssh2', () => {
       end(chunk?: Buffer | string) {
         if (chunk !== undefined) {
           execStream.write(chunk);
+        }
+        if (MockSshClient.holdExec) {
+          return execStream;
         }
         const result = MockSshClient.nextExecResult;
         if (result.stdout) {
@@ -86,6 +94,9 @@ jest.mock('ssh2', () => {
         const stream = new Writable({
           write(chunk, _encoding, callback) {
             chunks.push(Buffer.from(chunk));
+            if (MockSshClient.holdWrite) {
+              return;
+            }
             callback();
           },
         });
@@ -145,6 +156,9 @@ jest.mock('ssh2', () => {
     nextExecResult: { stdout: string; stderr: string; code: number };
     sftp: ReturnType<typeof createSftp>;
     lastStream?: ReturnType<typeof createExecStream>;
+    holdReady: boolean;
+    holdExec: boolean;
+    holdWrite: boolean;
     reset: () => void;
   };
   Object.setPrototypeOf(MockSshClient.prototype, Emitter.prototype);
@@ -164,6 +178,9 @@ jest.mock('ssh2', () => {
     }
     if (MockSshClient.connectError) {
       this.emit('error', MockSshClient.connectError);
+      return;
+    }
+    if (MockSshClient.holdReady) {
       return;
     }
     this.emit('ready');
@@ -196,6 +213,9 @@ jest.mock('ssh2', () => {
     MockSshClient.nextExecResult = { stdout: '', stderr: '', code: 0 };
     MockSshClient.sftp = createSftp();
     MockSshClient.lastStream = undefined;
+    MockSshClient.holdReady = false;
+    MockSshClient.holdExec = false;
+    MockSshClient.holdWrite = false;
   };
   MockSshClient.reset();
 
@@ -234,7 +254,10 @@ const MockClient = Client as unknown as {
     files: Map<string, Buffer>;
     statSize?: number;
   };
-  lastStream?: { command: string; stdin: Buffer };
+  lastStream?: { command: string; stdin: Buffer; destroy: () => unknown };
+  holdReady: boolean;
+  holdExec: boolean;
+  holdWrite: boolean;
   reset: () => void;
 };
 
@@ -281,9 +304,21 @@ describe('SshHostConnector', () => {
 
   const connectConfig = () => MockClient.instances.at(-1)?.config;
 
+  const captureFailure = (pending: Promise<unknown>) =>
+    pending.then(
+      () => {
+        throw new Error('expected the SSH operation to fail');
+      },
+      (error: unknown) => error
+    );
+
   beforeEach(() => {
     resetSshHostSessionsForTests();
     MockClient.reset();
+  });
+
+  afterEach(() => {
+    resetSshHostSessionsForTests();
   });
 
   describe('exec', () => {
@@ -485,6 +520,103 @@ describe('SshHostConnector', () => {
       expect(result).toEqual({ stdout: 'out', stderr: 'err', code: 7 });
     });
 
+    it('returns an unknown outcome when the expected identity does not match, without connecting', async () => {
+      const result = await createConnector().exec({
+        script: 'true',
+        expectIdentity: {
+          username: 'bob',
+          hostname: 'example.com',
+          port: 22,
+          hostKey: pinnedHostKey,
+        },
+      });
+
+      expect(result).toEqual({ stdout: '', stderr: '', code: 0, outcome: 'unknown' });
+      expect(MockClient.instances).toHaveLength(0);
+    });
+
+    it('returns an unknown outcome when skip verification has no host key to compare', async () => {
+      const result = await createConnector({ skipHostKeyVerification: true }).exec({
+        script: 'true',
+        expectIdentity: {
+          username: 'alice',
+          hostname: 'example.com',
+          port: 22,
+          hostKey: pinnedHostKey,
+        },
+      });
+
+      expect(result.outcome).toBe('unknown');
+      expect(MockClient.instances).toHaveLength(0);
+    });
+
+    it('returns an unknown outcome when authentication fails for a bound call', async () => {
+      MockClient.connectError = Object.assign(
+        new Error('All configured authentication methods failed'),
+        { level: 'client-authentication' }
+      );
+
+      const result = await createConnector().exec({
+        script: 'true',
+        expectIdentity: {
+          username: 'alice',
+          hostname: 'example.com',
+          port: 22,
+          hostKey: pinnedHostKey,
+        },
+      });
+
+      expect(result).toEqual({ stdout: '', stderr: '', code: 0, outcome: 'unknown' });
+    });
+
+    it('aborts an in-flight exec without closing the pooled client', async () => {
+      MockClient.holdExec = true;
+      const connector = createConnector();
+      const controller = new AbortController();
+
+      const pending = connector.exec({ script: 'sleep 30' }, undefined, controller.signal);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(MockClient.lastStream).toBeDefined();
+      controller.abort();
+
+      await expect(pending).rejects.toMatchObject({ name: 'SshLocalFailure', kind: 'aborted' });
+      expect(MockClient.instances[0]?.ended).toBe(false);
+    });
+
+    it('ends a client that has not finished connecting when the call is aborted', async () => {
+      MockClient.holdReady = true;
+      const connector = createConnector();
+      const controller = new AbortController();
+
+      const pending = connector.exec({ script: 'true' }, undefined, controller.signal);
+      await new Promise((resolve) => setImmediate(resolve));
+      controller.abort();
+
+      await expect(pending).rejects.toMatchObject({ kind: 'aborted' });
+      expect(MockClient.instances[0]?.ended).toBe(true);
+    });
+
+    it('reports the pinned account and host key without connecting', async () => {
+      const result = await createConnector({ host: 'example.com:2222' }).describeIdentity();
+
+      expect(result).toEqual({
+        identity: {
+          username: 'alice',
+          hostname: 'example.com',
+          port: 2222,
+          hostKey: pinnedHostKey,
+        },
+      });
+      expect(MockClient.instances).toHaveLength(0);
+    });
+
+    it('reports no identity when host key verification is skipped', async () => {
+      const result = await createConnector({ skipHostKeyVerification: true }).describeIdentity();
+
+      expect(result).toEqual({ identity: null });
+      expect(MockClient.instances).toHaveLength(0);
+    });
+
     it('returns code 255 for an authentication failure', async () => {
       MockClient.connectError = Object.assign(
         new Error('All configured authentication methods failed'),
@@ -509,6 +641,97 @@ describe('SshHostConnector', () => {
 
       expect(result.code).toBe(255);
       expect(result.stderr).toBe('connect ECONNREFUSED 127.0.0.1:22');
+    });
+
+    it('keeps listening for client errors before and after ready', async () => {
+      MockClient.holdReady = true;
+      const pending = createConnector().exec({ script: 'true' });
+      await new Promise((resolve) => setImmediate(resolve));
+      const connecting = MockClient.instances[0] as unknown as EventEmitter;
+
+      expect(() => {
+        connecting.emit(
+          'error',
+          Object.assign(new Error('connect ECONNRESET'), { level: 'client-socket' })
+        );
+        connecting.emit('error', new Error('second error'));
+      }).not.toThrow();
+      await expect(pending).resolves.toMatchObject({ code: 255, stderr: 'connect ECONNRESET' });
+
+      MockClient.holdReady = false;
+      const connector = createConnector();
+      await connector.exec({ script: 'true' });
+      const ready = MockClient.instances.at(-1) as unknown as EventEmitter;
+      expect(() => ready.emit('error', new Error('socket hang up'))).not.toThrow();
+      await connector.exec({ script: 'true' });
+      expect(MockClient.instances).toHaveLength(3);
+    });
+
+    it('times out a connection that never becomes ready', async () => {
+      jest.useFakeTimers();
+      try {
+        MockClient.holdReady = true;
+        const failure = captureFailure(createConnector().exec({ script: 'true' }));
+        await jest.advanceTimersByTimeAsync(SSH_OPERATION_TIMEOUT_MS);
+        await expect(failure).resolves.toMatchObject({ kind: 'timeout' });
+        expect(MockClient.instances[0]?.ended).toBe(true);
+      } finally {
+        resetSshHostSessionsForTests();
+        jest.useRealTimers();
+      }
+    });
+
+    it('times out an exec the server has not closed', async () => {
+      jest.useFakeTimers();
+      try {
+        MockClient.holdExec = true;
+        const failure = captureFailure(createConnector().exec({ script: 'sleep 30' }));
+        await jest.advanceTimersByTimeAsync(SSH_OPERATION_TIMEOUT_MS);
+        await expect(failure).resolves.toMatchObject({ kind: 'timeout' });
+        expect(MockClient.instances[0]?.ended).toBe(false);
+      } finally {
+        resetSshHostSessionsForTests();
+        jest.useRealTimers();
+      }
+    });
+
+    it('rejects a new session past the pooled session cap', async () => {
+      setSshHostLimitsForTests({ maxPooledSessions: 2 });
+      MockClient.holdReady = true;
+      const controllers = [new AbortController(), new AbortController()];
+      const pending = ['a.example', 'b.example'].map((host, index) =>
+        createConnector({ host }).exec({ script: 'true' }, undefined, controllers[index].signal)
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+
+      await expect(createConnector({ host: 'c.example' }).exec({ script: 'true' })).rejects.toThrow(
+        /Too many SSH sessions/
+      );
+
+      const settled = Promise.allSettled(pending);
+      for (const controller of controllers) {
+        controller.abort();
+      }
+      await settled;
+    });
+
+    it('rejects an operation past the in-flight cap', async () => {
+      setSshHostLimitsForTests({ maxInFlight: 2 });
+      MockClient.holdExec = true;
+      const connector = createConnector();
+      const controllers = [new AbortController(), new AbortController()];
+      const pending = controllers.map((controller) =>
+        connector.exec({ script: 'true' }, undefined, controller.signal)
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+
+      await expect(connector.exec({ script: 'true' })).rejects.toThrow(/in-flight/);
+
+      const settled = Promise.allSettled(pending);
+      for (const controller of controllers) {
+        controller.abort();
+      }
+      await settled;
     });
 
     it('reuses one session per connector for the idle window', async () => {
@@ -619,6 +842,73 @@ describe('SshHostConnector', () => {
         '{"ok":true}'
       );
       expect(MockClient.lastStream).toBeUndefined();
+    });
+
+    it('times out an upload the server has not finished', async () => {
+      jest.useFakeTimers();
+      try {
+        MockClient.holdWrite = true;
+        const failure = captureFailure(
+          createConnector().uploadFile({
+            remotePath: '/tmp/payload.bin',
+            content: Buffer.from('hello').toString('base64'),
+            encoding: 'base64',
+          })
+        );
+        await jest.advanceTimersByTimeAsync(SSH_OPERATION_TIMEOUT_MS);
+        await expect(failure).resolves.toMatchObject({ kind: 'timeout' });
+      } finally {
+        resetSshHostSessionsForTests();
+        jest.useRealTimers();
+      }
+    });
+
+    it('rejects an upload that would exceed the connector buffer cap', async () => {
+      setSshHostLimitsForTests({ maxBufferedBytes: 20 });
+      MockClient.holdWrite = true;
+      const connector = createConnector();
+      const controller = new AbortController();
+      const pending = connector.uploadFile(
+        {
+          remotePath: '/tmp/a.bin',
+          content: Buffer.from('hello').toString('base64'),
+          encoding: 'base64',
+        },
+        undefined,
+        controller.signal
+      );
+
+      await expect(
+        connector.uploadFile({
+          remotePath: '/tmp/b.bin',
+          content: Buffer.from('hello').toString('base64'),
+          encoding: 'base64',
+        })
+      ).rejects.toThrow(/buffered data exceeded/);
+
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ kind: 'aborted' });
+    });
+
+    it('aborts an in-flight upload without closing the pooled client', async () => {
+      MockClient.holdWrite = true;
+      const connector = createConnector();
+      const controller = new AbortController();
+
+      const pending = connector.uploadFile(
+        {
+          remotePath: '/tmp/payload.bin',
+          content: Buffer.from('hello').toString('base64'),
+          encoding: 'base64',
+        },
+        undefined,
+        controller.signal
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      controller.abort();
+
+      await expect(pending).rejects.toMatchObject({ name: 'SshLocalFailure', kind: 'aborted' });
+      expect(MockClient.instances[0]?.ended).toBe(false);
     });
   });
 });
