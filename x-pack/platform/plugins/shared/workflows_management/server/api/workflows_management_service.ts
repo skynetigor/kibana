@@ -121,6 +121,7 @@ import {
   WorkflowCrudService,
 } from '../services/workflow_crud_service';
 import type {
+  DescendantExecutionStatusCountsParams,
   ProcessedWaitForInputFacets,
   ProcessedWaitForInputFilters,
   WaitForInputListResult,
@@ -186,6 +187,8 @@ export interface SearchWorkflowExecutionsParams {
   startedBefore?: string;
   /** Opaque `search_after` sort values from a prior page. */
   searchAfter?: estypes.FieldValue[];
+  /** Leaves out managed executions, for callers without the managed execution read privilege. */
+  excludeManagedExecutions?: boolean;
 }
 
 export class WorkflowsService {
@@ -327,6 +330,7 @@ export class WorkflowsService {
       workflowStorage: this.workflowStorage,
       esClient: this.esClient,
       workflowExecutionsDataClient: this.workflowExecutionsDataClient,
+      userProfile: coreStart.userProfile,
     });
 
     await this.initializeChangeHistoryService(coreStart);
@@ -712,6 +716,14 @@ export class WorkflowsService {
     return this.executionQueryService.getWorkflowExecutionStatuses(executionIds, spaceId);
   }
 
+  public async getDescendantExecutionStatusCounts(
+    params: DescendantExecutionStatusCountsParams,
+    spaceId: string
+  ): Promise<WorkflowExecutionStatusCounts> {
+    await this.ensureInitialized();
+    return this.executionQueryService.getDescendantExecutionStatusCounts(params, spaceId);
+  }
+
   public async getChildWorkflowExecutions(
     parentExecutionId: string,
     spaceId: string
@@ -798,7 +810,8 @@ export class WorkflowsService {
     executionId: string,
     request: KibanaRequest,
     channel: string | undefined,
-    spaceId: string
+    spaceId: string,
+    options?: { refreshImmediately?: boolean }
   ): Promise<HitlStepClaim | null> {
     await this.ensureInitialized();
     // Resolve responder identity server-side so callers cannot spoof audit metadata.
@@ -807,7 +820,8 @@ export class WorkflowsService {
       stepExecutionId,
       executionId,
       { respondedBy, respondedAt: new Date().toISOString(), channel },
-      spaceId
+      spaceId,
+      options
     );
   }
 

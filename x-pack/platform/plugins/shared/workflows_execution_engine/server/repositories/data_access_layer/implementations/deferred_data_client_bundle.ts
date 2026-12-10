@@ -140,7 +140,7 @@ export class DeferredDataClientBundle implements DataClientBundle {
 
     return {
       getByIds: (ids, options) => call('getByIds', (client) => client.getByIds(ids, options)),
-      bulkCreate: (request) => call('bulkCreate', (client) => client.bulkCreate(request)),
+      bulk: (request) => call('bulk', (client) => client.bulk(request)),
     };
   }
 
