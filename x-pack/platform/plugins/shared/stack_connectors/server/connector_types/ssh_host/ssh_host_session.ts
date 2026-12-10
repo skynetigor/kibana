@@ -5,10 +5,10 @@
  * 2.0.
  */
 
-import { createHash, timingSafeEqual } from 'crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import { Client, utils } from 'ssh2';
 import type { ConnectConfig, ExecStream, SFTPWrapper } from 'ssh2';
-import { AUTH_TYPE } from '@kbn/connector-schemas/ssh_host';
+import { AUTH_TYPE, pinnedHostKeyType } from '@kbn/connector-schemas/ssh_host';
 import type { AuthType } from '@kbn/connector-schemas/ssh_host';
 
 const MAX_BUFFER_BYTES = 100 * 1024 * 1024;
@@ -107,11 +107,21 @@ interface PooledSession {
   client: Client;
   refs: number;
   dead: boolean;
+  /** End the socket when the last in-flight caller releases a retired session. */
+  endOnRelease?: boolean;
+  password?: string;
+  privateKey?: string;
   timer?: NodeJS.Timeout;
 }
 
+interface OpeningSession {
+  promise: Promise<PooledSession>;
+  password?: string;
+  privateKey?: string;
+}
+
 const sessions = new Map<string, PooledSession>();
-const opening = new Map<string, Promise<PooledSession>>();
+const opening = new Map<string, OpeningSession>();
 const openingByConnector = new Map<string, number>();
 const inFlightByConnector = new Map<string, number>();
 const bufferedBytesByConnector = new Map<string, number>();
@@ -177,11 +187,24 @@ const sessionKey = (target: SshTarget): string =>
         target.skipHostKeyVerification ? '1' : '0',
         target.hostKey ?? '',
         target.allowLegacyAlgorithms ? '1' : '0',
-        target.password ?? '',
-        target.privateKey ?? '',
       ].join('\0')
     )
     .digest('hex');
+
+/** Equal-length compare so a different secret cannot reuse a pooled login. */
+const sameSecret = (
+  current: { password?: string; privateKey?: string },
+  target: SshTarget
+): boolean => {
+  const leftPassword = Buffer.from(current.password ?? '');
+  const rightPassword = Buffer.from(target.password ?? '');
+  const leftKey = Buffer.from(current.privateKey ?? '');
+  const rightKey = Buffer.from(target.privateKey ?? '');
+  if (leftPassword.length !== rightPassword.length || leftKey.length !== rightKey.length) {
+    return false;
+  }
+  return timingSafeEqual(leftPassword, rightPassword) && timingSafeEqual(leftKey, rightKey);
+};
 
 /** Compares the key the server presents with the pinned blob. Runs before user authentication. */
 const pinnedHostKeyMatches = (target: SshTarget, key: Buffer): boolean => {
@@ -197,6 +220,18 @@ const pinnedHostKeyMatches = (target: SshTarget, key: Buffer): boolean => {
 
 const normalizePrivateKey = (key: string): string => `${key.replace(/\r/g, '').trimEnd()}\n`;
 
+/** Host-key algorithms that present the pinned key. RSA uses the SHA-2 signature names. */
+const serverHostKeyForPin = (hostKey: string | undefined): string[] | undefined => {
+  const type = pinnedHostKeyType(hostKey);
+  if (!type) {
+    return undefined;
+  }
+  if (type === 'ssh-rsa') {
+    return ['rsa-sha2-512', 'rsa-sha2-256'];
+  }
+  return [type];
+};
+
 const connectConfig = (target: SshTarget): ConnectConfig => {
   const config: ConnectConfig = {
     host: target.hostname,
@@ -207,8 +242,15 @@ const connectConfig = (target: SshTarget): ConnectConfig => {
     keepaliveCountMax: KEEPALIVE_COUNT_MAX,
   };
 
+  const serverHostKey = target.skipHostKeyVerification
+    ? undefined
+    : serverHostKeyForPin(target.hostKey);
   if (!target.allowLegacyAlgorithms) {
-    config.algorithms = MODERN_SSH_ALGORITHMS;
+    config.algorithms = serverHostKey
+      ? { ...MODERN_SSH_ALGORITHMS, serverHostKey }
+      : MODERN_SSH_ALGORITHMS;
+  } else if (serverHostKey) {
+    config.algorithms = { serverHostKey };
   }
 
   if (!target.skipHostKeyVerification) {
@@ -298,6 +340,13 @@ const openClient = (target: SshTarget, key: string, signal?: AbortSignal): Promi
     }
     // One listener for the life of the client. A second error before ready must not crash the process.
     let session: PooledSession | undefined;
+    const onDisconnect = () => {
+      if (session) {
+        markDead(session);
+        return;
+      }
+      fail(new Error('SSH connection closed'));
+    };
     client.on('error', (error: Error) => {
       if (session) {
         markDead(session);
@@ -305,13 +354,23 @@ const openClient = (target: SshTarget, key: string, signal?: AbortSignal): Promi
       }
       fail(error);
     });
+    client.on('close', onDisconnect);
+    client.on('end', onDisconnect);
     client.once('ready', () => {
       if (settled) {
         return;
       }
       settled = true;
       detachAbort();
-      session = { key, connectorId: target.connectorId, client, refs: 0, dead: false };
+      session = {
+        key,
+        connectorId: target.connectorId,
+        client,
+        refs: 0,
+        dead: false,
+        password: target.password,
+        privateKey: target.privateKey,
+      };
       sessions.set(key, session);
       resolve(session);
     });
@@ -329,35 +388,21 @@ const openClient = (target: SshTarget, key: string, signal?: AbortSignal): Promi
     }
   });
 
-const acquire = async (target: SshTarget, signal?: AbortSignal): Promise<PooledSession> => {
-  throwIfAborted(signal);
-  const key = sessionKey(target);
-  const current = sessions.get(key);
-  if (current && !current.dead) {
-    current.refs += 1;
-    if (current.timer) {
-      clearTimeout(current.timer);
-      current.timer = undefined;
+/** Drops a pooled login so a changed secret cannot keep using it. */
+const retireForSecretChange = (session: PooledSession): void => {
+  markDead(session);
+  if (session.refs <= 0) {
+    try {
+      session.client.end();
+    } catch {
+      // The socket is already closed.
     }
-    return current;
+    return;
   }
+  session.endOnRelease = true;
+};
 
-  let pending = opening.get(key);
-  const ownsOpen = pending == null;
-  if (!pending) {
-    if (liveSessionCount(target.connectorId) >= limits.maxPooledSessions) {
-      throw new Error('Too many SSH sessions for this connector');
-    }
-    adjustCount(openingByConnector, target.connectorId, 1);
-    pending = openClient(target, key, signal).finally(() => {
-      opening.delete(key);
-      adjustCount(openingByConnector, target.connectorId, -1);
-    });
-    opening.set(key, pending);
-  }
-
-  // A later abort of a caller that did not open the socket must not close it for the owner.
-  const session = ownsOpen ? await pending : await raceAbort(pending, signal);
+const claim = (session: PooledSession): PooledSession => {
   if (session.dead) {
     const error = new Error('SSH connection closed') as SshClientError;
     error.level = 'client-socket';
@@ -371,11 +416,64 @@ const acquire = async (target: SshTarget, signal?: AbortSignal): Promise<PooledS
   return session;
 };
 
+const acquire = async (target: SshTarget, signal?: AbortSignal): Promise<PooledSession> => {
+  throwIfAborted(signal);
+  const key = sessionKey(target);
+  const current = sessions.get(key);
+  if (current && !current.dead) {
+    if (sameSecret(current, target)) {
+      return claim(current);
+    }
+    retireForSecretChange(current);
+  }
+
+  const pending = opening.get(key);
+  if (pending) {
+    if (sameSecret(pending, target)) {
+      // A later abort of a caller that did not open the socket must not close it for the owner.
+      return claim(await raceAbort(pending.promise, signal));
+    }
+    try {
+      retireForSecretChange(await raceAbort(pending.promise, signal));
+    } catch (error) {
+      if (signal?.aborted) {
+        throw error;
+      }
+    }
+    return acquire(target, signal);
+  }
+
+  if (liveSessionCount(target.connectorId) >= limits.maxPooledSessions) {
+    throw new Error('Too many SSH sessions for this connector');
+  }
+  adjustCount(openingByConnector, target.connectorId, 1);
+  const record: OpeningSession = {
+    password: target.password,
+    privateKey: target.privateKey,
+    promise: openClient(target, key, signal).finally(() => {
+      opening.delete(key);
+      adjustCount(openingByConnector, target.connectorId, -1);
+    }),
+  };
+  opening.set(key, record);
+  return claim(await record.promise);
+};
+
 const release = (session: PooledSession): void => {
-  if (session.dead) {
+  if (session.dead && !session.endOnRelease) {
     return;
   }
   session.refs -= 1;
+  if (session.dead) {
+    if (session.refs <= 0) {
+      try {
+        session.client.end();
+      } catch {
+        // The socket is already closed.
+      }
+    }
+    return;
+  }
   if (session.refs > 0) {
     return;
   }
@@ -443,7 +541,7 @@ const withSession = async <T>(
 
 const remoteCommand = (): string =>
   "sh -c 'f=$(mktemp) || exit 1; " +
-  'if command -v base64 >/dev/null 2>&1; then base64 -d > "$f"; else openssl base64 -d -A > "$f"; fi; ' +
+  'if command -v base64 >/dev/null 2>&1; then base64 -d > "$f" || exit 1; else openssl base64 -d -A > "$f" || exit 1; fi; ' +
   'bash "$f"; rc=$?; rm -f "$f"; exit $rc\'';
 
 const execOnClient = (
@@ -490,6 +588,9 @@ const execOnClient = (
     }
 
     const take = (chunks: Buffer[], bytes: number, chunk: Buffer): number => {
+      if (settled) {
+        return bytes;
+      }
       const next = bytes + chunk.length;
       if (next > MAX_BUFFER_BYTES) {
         fail(new SshLocalFailure('output-limit', `ssh output exceeded ${MAX_BUFFER_BYTES} bytes`));
@@ -539,8 +640,8 @@ const execOnClient = (
         }
         finish(() =>
           resolve({
-            stdout: Buffer.concat(stdoutChunks).toString('utf8').trim(),
-            stderr: Buffer.concat(stderrChunks).toString('utf8').trim(),
+            stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+            stderr: Buffer.concat(stderrChunks).toString('utf8'),
             code: typeof code === 'number' ? code : SSH_CLIENT_FAILURE_CODE,
           })
         );
@@ -712,54 +813,100 @@ const sftpRead = (
     });
   });
 
-const sftpWrite = (
+const sftpCall = (
+  signal: AbortSignal | undefined,
+  run: (callback: (error: Error | null | undefined) => void) => void
+): Promise<void> =>
+  raceAbort(
+    new Promise((resolve, reject) => {
+      run((error) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve();
+      });
+    }),
+    signal
+  );
+
+const sftpUnlink = (sftp: SFTPWrapper, remotePath: string, signal?: AbortSignal): Promise<void> =>
+  sftpCall(signal, (callback) => sftp.unlink(remotePath, callback));
+
+const sftpRename = (
+  sftp: SFTPWrapper,
+  source: string,
+  destination: string,
+  signal?: AbortSignal
+): Promise<void> => sftpCall(signal, (callback) => sftp.rename(source, destination, callback));
+
+/** OpenSSH refuses a plain rename over an existing file. POSIX rename replaces it. */
+const replaceUploadedFile = (
+  sftp: SFTPWrapper,
+  source: string,
+  destination: string,
+  signal?: AbortSignal
+): Promise<void> => {
+  if (sftp.ext_openssh_rename) {
+    return sftpCall(signal, (callback) => sftp.ext_openssh_rename!(source, destination, callback));
+  }
+  return sftpRename(sftp, source, destination, signal);
+};
+
+/** Writes beside the destination, then renames, so a failed transfer does not truncate the live file. */
+const sftpWrite = async (
   sftp: SFTPWrapper,
   remotePath: string,
   bytes: Buffer,
   signal?: AbortSignal
-): Promise<void> =>
-  new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(abortError());
-      return;
-    }
-    let settled = false;
-    let detachAbort: () => void = () => undefined;
-    const finish = (settle: () => void) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      detachAbort();
-      settle();
-    };
-    let aborted = false;
-    const stream = sftp.createWriteStream(remotePath);
-    const failAborted = () => {
-      aborted = true;
-      stream.destroy();
-      finish(() => reject(abortError()));
-    };
-    if (signal) {
-      signal.addEventListener('abort', failAborted, { once: true });
-      detachAbort = () => signal.removeEventListener('abort', failAborted);
-    }
-    stream.on('error', (error: Error) => {
-      if (aborted) {
+): Promise<void> => {
+  throwIfAborted(signal);
+  const tempPath = `${remotePath}.wf-upload-${randomBytes(8).toString('hex')}`;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let detachAbort: () => void = () => undefined;
+      const finish = (settle: () => void) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        detachAbort();
+        settle();
+      };
+      let aborted = false;
+      const stream = sftp.createWriteStream(tempPath);
+      const failAborted = () => {
+        aborted = true;
+        stream.destroy();
         finish(() => reject(abortError()));
-        return;
+      };
+      if (signal) {
+        signal.addEventListener('abort', failAborted, { once: true });
+        detachAbort = () => signal.removeEventListener('abort', failAborted);
       }
-      finish(() => reject(new Error(`Failed to upload file to ${remotePath}: ${error.message}`)));
+      stream.on('error', (error: Error) => {
+        if (aborted) {
+          finish(() => reject(abortError()));
+          return;
+        }
+        finish(() => reject(new Error(`Failed to upload file to ${remotePath}: ${error.message}`)));
+      });
+      stream.on('close', () => {
+        if (aborted) {
+          finish(() => reject(abortError()));
+          return;
+        }
+        finish(() => resolve());
+      });
+      stream.end(bytes);
     });
-    stream.on('close', () => {
-      if (aborted) {
-        finish(() => reject(abortError()));
-        return;
-      }
-      finish(() => resolve());
-    });
-    stream.end(bytes);
-  });
+    await replaceUploadedFile(sftp, tempPath, remotePath, signal);
+  } catch (error) {
+    await sftpUnlink(sftp, tempPath, signal).catch(() => undefined);
+    throw error;
+  }
+};
 
 const sizeLimitMessage = (size: number, maxBytes: number): string =>
   `Remote file exceeds max-step-size (${size} bytes > ${maxBytes} bytes). Increase max-step-size on this step or download a smaller file.`;

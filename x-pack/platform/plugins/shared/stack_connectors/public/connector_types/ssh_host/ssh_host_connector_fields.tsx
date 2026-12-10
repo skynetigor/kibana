@@ -5,10 +5,14 @@
  * 2.0.
  */
 
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { EuiSpacer } from '@elastic/eui';
 import { KbnInfoCallout, KbnWarningCallout } from '@kbn/ui-callout';
-import { UseField, useFormData } from '@kbn/es-ui-shared-plugin/static/forms/hook_form_lib';
+import {
+  UseField,
+  useFormContext,
+  useFormData,
+} from '@kbn/es-ui-shared-plugin/static/forms/hook_form_lib';
 import {
   TextField,
   PasswordField,
@@ -34,6 +38,15 @@ const SshHostConnectorFieldsComponent: React.FunctionComponent<ActionConnectorFi
   });
   const authType = config?.authType ?? AUTH_TYPE.PrivateKey;
   const skipHostKeyVerification = config?.skipHostKeyVerification ?? false;
+  const { validateFields } = useFormContext();
+  const skipInitialValidation = useRef(true);
+  useEffect(() => {
+    if (skipInitialValidation.current) {
+      skipInitialValidation.current = false;
+      return;
+    }
+    void validateFields(['config.hostKey', 'config.skipHostKeyVerification']);
+  }, [authType, skipHostKeyVerification, validateFields]);
 
   const authOptions = [
     {
@@ -264,7 +277,7 @@ const SshHostConnectorFieldsComponent: React.FunctionComponent<ActionConnectorFi
             'xpack.stackConnectors.components.sshHost.skipHostKeyVerificationHelp',
             {
               defaultMessage:
-                'Insecure. Disables SSH host key checks. Use only for lab hosts that change keys often.',
+                'Insecure. Kibana then trusts any server. Use only for lab hosts that change keys often. You cannot turn this on with password authentication.',
             }
           ),
           validations: [

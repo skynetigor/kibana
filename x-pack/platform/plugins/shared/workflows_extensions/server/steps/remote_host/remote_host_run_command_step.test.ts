@@ -7,7 +7,6 @@
 
 import { ExecutionError } from '@kbn/workflows/server';
 import { describeVerifiedIdentity, execScript, uploadFile } from './execute_in_connector';
-import { createStableJobId } from './remote_host_job';
 import { createRemoteHostRunCommandStepDefinition } from './remote_host_run_command_step';
 import type { PollHandlerContext, StepHandlerContext } from '../../step_registry/types';
 
@@ -168,11 +167,19 @@ describe('createRemoteHostRunCommandStepDefinition', () => {
         })
       );
 
-      const uploaded = mockedUploadFile.mock.calls
-        .map((call) => (call[1] as { content?: string }).content ?? '')
+      const staged = mockedExecScript.mock.calls
+        .map((call) => String(call[1]))
+        .filter((script) => script.includes('base64 -d >'))
+        .map((script) =>
+          Buffer.from(
+            script.match(/printf '%s' '([A-Za-z0-9+/=]+)'/)?.[1] ?? '',
+            'base64'
+          ).toString('utf8')
+        )
         .join('\n');
-      expect(uploaded).toContain(rawCommand);
-      expect(uploaded).not.toContain('cat /etc/shadow');
+      expect(staged).toContain(rawCommand);
+      expect(staged).not.toContain('cat /etc/shadow');
+      expect(mockedUploadFile).not.toHaveBeenCalled();
     });
 
     it('returns an error when command is empty', async () => {
@@ -187,15 +194,23 @@ describe('createRemoteHostRunCommandStepDefinition', () => {
 
       expect(result).toEqual({
         state: {
-          jobId: createStableJobId({ executionId: 'exec-1', stepId: 'run-command' }),
+          jobId: expect.stringMatching(
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+          ),
           stdoutOffset: 0,
           stderrOffset: 0,
           polls: 0,
           identity,
         },
       });
-      expect(mockedUploadFile).toHaveBeenCalledTimes(1);
-      expect(mockedExecScript).toHaveBeenCalledTimes(2);
+      const firstJobId = (result as { state: { jobId: string } }).state.jobId;
+      expect(mockedExecScript.mock.calls[0][1]).toContain(firstJobId);
+
+      const again = await start()(createContext());
+      const secondJobId = (again as { state: { jobId: string } }).state.jobId;
+      expect(secondJobId).not.toBe(firstJobId);
+      expect(mockedUploadFile).not.toHaveBeenCalled();
+      expect(mockedExecScript).toHaveBeenCalledTimes(6);
       expect(mockedExecScript).toHaveBeenCalledWith(
         expect.anything(),
         expect.stringContaining('-gt 10485760'),

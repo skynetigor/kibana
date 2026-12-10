@@ -94,6 +94,10 @@ jest.mock('ssh2', () => {
         const stream = new Writable({
           write(chunk, _encoding, callback) {
             chunks.push(Buffer.from(chunk));
+            if (MockSshClient.failWrite) {
+              callback(new Error('connection reset'));
+              return;
+            }
             if (MockSshClient.holdWrite) {
               return;
             }
@@ -104,6 +108,37 @@ jest.mock('ssh2', () => {
           sftp.files.set(path, Buffer.concat(chunks));
         });
         return stream;
+      },
+      ext_openssh_rename(
+        source: string,
+        destination: string,
+        callback: (err: Error | null) => void
+      ) {
+        sftp.calls.push(`posix-rename ${source} ${destination}`);
+        const body = sftp.files.get(source);
+        if (!body) {
+          callback(new Error('No such file'));
+          return;
+        }
+        sftp.files.set(destination, body);
+        sftp.files.delete(source);
+        callback(null);
+      },
+      rename(source: string, destination: string, callback: (err: Error | null) => void) {
+        sftp.calls.push(`rename ${source} ${destination}`);
+        const body = sftp.files.get(source);
+        if (!body) {
+          callback(new Error('No such file'));
+          return;
+        }
+        sftp.files.set(destination, body);
+        sftp.files.delete(source);
+        callback(null);
+      },
+      unlink(path: string, callback: (err: Error | null) => void) {
+        sftp.calls.push(`unlink ${path}`);
+        sftp.files.delete(path);
+        callback(null);
       },
       end() {
         sftp.calls.push('end');
@@ -159,6 +194,7 @@ jest.mock('ssh2', () => {
     holdReady: boolean;
     holdExec: boolean;
     holdWrite: boolean;
+    failWrite: boolean;
     reset: () => void;
   };
   Object.setPrototypeOf(MockSshClient.prototype, Emitter.prototype);
@@ -208,7 +244,10 @@ jest.mock('ssh2', () => {
 
   MockSshClient.reset = () => {
     MockSshClient.instances = [];
-    MockSshClient.hostKey = Buffer.from('host-key-a');
+    MockSshClient.hostKey = Buffer.from(
+      'AAAAC3NzaC1lZDI1NTE5AAAAIAkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ',
+      'base64'
+    );
     MockSshClient.connectError = null;
     MockSshClient.nextExecResult = { stdout: '', stderr: '', code: 0 };
     MockSshClient.sftp = createSftp();
@@ -216,6 +255,7 @@ jest.mock('ssh2', () => {
     MockSshClient.holdReady = false;
     MockSshClient.holdExec = false;
     MockSshClient.holdWrite = false;
+    MockSshClient.failWrite = false;
   };
   MockSshClient.reset();
 
@@ -263,7 +303,7 @@ const MockClient = Client as unknown as {
 
 describe('SshHostConnector', () => {
   const privateKey = '-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----';
-  const pinnedHostKey = Buffer.from('host-key-a').toString('base64');
+  const pinnedHostKey = 'AAAAC3NzaC1lZDI1NTE5AAAAIAkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ';
 
   const createConnector = (
     overrides: {
@@ -287,7 +327,8 @@ describe('SshHostConnector', () => {
           host: overrides.host ?? 'example.com',
           authType: overrides.authType ?? AUTH_TYPE.PrivateKey,
           skipHostKeyVerification: overrides.skipHostKeyVerification ?? false,
-          hostKey: overrides.hostKey === undefined ? pinnedHostKey : overrides.hostKey ?? undefined,
+          hostKey:
+            overrides.hostKey === undefined ? pinnedHostKey : (overrides.hostKey ?? undefined),
         },
         connector: { id: overrides.id ?? '1', type: CONNECTOR_ID },
         secrets: {
@@ -361,6 +402,29 @@ describe('SshHostConnector', () => {
       ).toBe('hostname -f');
     });
 
+    it('offers only the host-key type encoded in the pin', async () => {
+      const blobFor = (type: string) => {
+        const typeBytes = Buffer.from(type, 'ascii');
+        const body = Buffer.alloc(4 + typeBytes.length + 8);
+        body.writeUInt32BE(typeBytes.length, 0);
+        typeBytes.copy(body, 4);
+        return body.toString('base64');
+      };
+
+      await createConnector({ hostKey: blobFor('ssh-ed25519') }).exec({ script: 'true' });
+      expect(connectConfig()?.algorithms?.serverHostKey).toEqual(['ssh-ed25519']);
+
+      await createConnector({ hostKey: blobFor('ssh-rsa') }).exec({ script: 'true' });
+      expect(connectConfig()?.algorithms?.serverHostKey).toEqual(['rsa-sha2-512', 'rsa-sha2-256']);
+
+      await createConnector({ hostKey: blobFor('ssh-rsa'), allowLegacyAlgorithms: true }).exec({
+        script: 'true',
+      });
+      expect(connectConfig()?.algorithms).toEqual({
+        serverHostKey: ['rsa-sha2-512', 'rsa-sha2-256'],
+      });
+    });
+
     it('skips host key verification only when explicitly enabled', async () => {
       await createConnector({ skipHostKeyVerification: true }).exec({ script: 'true' });
 
@@ -372,9 +436,9 @@ describe('SshHostConnector', () => {
         script: 'true',
       });
 
-      expect(connectConfig()?.hostVerifier?.(Buffer.from('host-key-a'), () => undefined)).toBe(
-        true
-      );
+      expect(
+        connectConfig()?.hostVerifier?.(Buffer.from(pinnedHostKey, 'base64'), () => undefined)
+      ).toBe(true);
     });
 
     it('rejects a server key that does not match the pin before authentication', async () => {
@@ -762,6 +826,42 @@ describe('SshHostConnector', () => {
         jest.useRealTimers();
       }
     });
+
+    it('opens a new session when the private key or password changes', async () => {
+      const connector = createConnector({ id: 'conn-secret' });
+      await connector.exec({ script: 'true' });
+      await connector.exec({ script: 'true' });
+      expect(MockClient.instances).toHaveLength(1);
+
+      await createConnector({ id: 'conn-secret', sshPrivateKey: `${privateKey}\nrotated` }).exec({
+        script: 'true',
+      });
+      expect(MockClient.instances).toHaveLength(2);
+      expect(MockClient.instances[0]?.ended).toBe(true);
+
+      await createConnector({
+        id: 'conn-secret',
+        authType: AUTH_TYPE.Password,
+        password: 'secret',
+        sshPrivateKey: null,
+      }).exec({ script: 'true' });
+      await createConnector({
+        id: 'conn-secret',
+        authType: AUTH_TYPE.Password,
+        password: 'secret',
+        sshPrivateKey: null,
+      }).exec({ script: 'true' });
+      expect(MockClient.instances).toHaveLength(3);
+
+      await createConnector({
+        id: 'conn-secret',
+        authType: AUTH_TYPE.Password,
+        password: 'rotated',
+        sshPrivateKey: null,
+      }).exec({ script: 'true' });
+      expect(MockClient.instances).toHaveLength(4);
+      expect(MockClient.instances[2]?.ended).toBe(true);
+    });
   });
 
   describe('parseHost', () => {
@@ -835,13 +935,34 @@ describe('SshHostConnector', () => {
         'mkdir /opt',
         'stat /opt/app',
         'mkdir /opt/app',
-        'write /opt/app/config.json',
+        expect.stringMatching(/^write \/opt\/app\/config\.json\.wf-upload-[0-9a-f]{16}$/),
+        expect.stringMatching(
+          /^posix-rename \/opt\/app\/config\.json\.wf-upload-[0-9a-f]{16} \/opt\/app\/config\.json$/
+        ),
         'end',
       ]);
       expect(MockClient.sftp.files.get('/opt/app/config.json')?.toString('utf8')).toBe(
         '{"ok":true}'
       );
       expect(MockClient.lastStream).toBeUndefined();
+    });
+
+    it('leaves an existing file in place when the transfer fails', async () => {
+      MockClient.sftp.files.set('/opt/app/config.json', Buffer.from('previous'));
+      MockClient.failWrite = true;
+
+      await expect(
+        createConnector().uploadFile({
+          remotePath: '/opt/app/config.json',
+          content: Buffer.from('next').toString('base64'),
+          encoding: 'base64',
+        })
+      ).rejects.toThrow(/Failed to upload file/);
+
+      expect(MockClient.sftp.files.get('/opt/app/config.json')?.toString('utf8')).toBe('previous');
+      expect([...MockClient.sftp.files.keys()].some((path) => path.includes('.wf-upload-'))).toBe(
+        false
+      );
     });
 
     it('times out an upload the server has not finished', async () => {
