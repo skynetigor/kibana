@@ -18,13 +18,13 @@ Each execution owns a byte-bounded LRU of step outputs. The executions IO stream
 
 The default cache budget is 10 MB (`eviction.maxCacheSize`). An output is stored in the LRU only when it is at most `eviction.minPayloadSize` (default 10 KB). A larger output is still returned for the current read and held on the snapshot until the node finishes. It is not kept for a later node.
 
-Inputs and outputs share the byte budget. A fitting input is cached because a loop re-reads it on later iterations. An input that does not fit is still returned for the current read and is not kept for a later node.
+Inputs are not cached. Later steps re-read outputs, and the byte budget is for those. An input is read while its step or foreach is current. Caching it would evict the outputs the next steps need.
 
 ### Accessibility-keyed LRU
 
 Durable identity remains the step-execution id (`executionId`). The LRU is an accessibility cache: callers pass a `contextId` built as `buildStepIoContextId(stepId, scopeStack)` — the step name plus parallel branch lineage, without foreach/while/retry attempt ids. Sequential loop iterations therefore share one cache slot; concurrent parallel branches do not.
 
-`StepIoService` does not invent `contextId`. The LRU key is `type` + `contextId` (for example `output:${contextId}`). Entries are stamped with `executionId` so a hit is valid only for that execution. Inputs and outputs that fit are admitted.
+`StepIoService` does not invent `contextId`. The LRU key is `type` + `contextId` (for example `output:${contextId}`). Entries are stamped with `executionId` so a hit is valid only for that execution. Only outputs are admitted.
 
 Read order is the pending write, then the stamped cache, then the executions IO stream. A write that has not been flushed wins over the LRU. A write that arrives while a fetch is in flight wins over the stored document.
 
@@ -34,7 +34,7 @@ Read order is the pending write, then the stamped cache, then the executions IO 
 
 `StepIoService.write({ executionId, contextId, type, value, sizeBytes? })` queues the input or output. `flush` stores it on the executions IO stream as `input:<stepExecutionId>` or `output:<stepExecutionId>`. The step document keeps those ids and does not store the payload. Workflow input and output stay on the execution document.
 
-A fitting input or output is placed in the LRU when it is written. A flush removes it from the queue and leaves it in the LRU. A value that no longer fits is removed from the LRU.
+A fitting output is placed in the LRU when it is written. A flush removes it from the queue and leaves it in the LRU. An output that no longer fits is removed from the LRU. Inputs are queued and stored, and are never placed in the LRU.
 
 A create that fails is not sent again. The run fails, and later steps do not run. A write that arrives during a successful create stays queued and is stored by the next batch in that flush.
 
@@ -51,7 +51,10 @@ The target steps come from static analysis of the node and, when a handler passe
 - A named `steps.<id>` reference is fetched as an output.
 - An ambiguous reference, such as `steps[variables.name]`, fetches every predecessor output.
 - An analysis result that names nothing fetches nothing. There is no fallback that reloads every predecessor.
-- `variables` also fetches every `data.set` output. A node that does not read `variables` does not.
+- `variables` on **new runs** (execution has `state.variables` directory) fetches the referenced
+  variable IO docs — static keys when analysis can name them, otherwise every directory entry.
+  **Legacy runs** without a directory still fetch every `data.set` output for the merge path.
+  A node that does not read `variables` fetches neither.
 - `foreach.item` fetches the closest foreach-iteration input (`{ item }`). `foreach.items` fetches the closest foreach step input. `steps.<id>.item` and `steps.<id>.items` fetch that named loop. A dynamic parallel has no iteration step, so its item is still `items[index]` on that step. `index` and `total` do not fetch a payload.
 
 Literal bracket references are recognized: Liquid rewrites `steps["producer"]` to `steps.producer`, and the id extractor also reads `steps['my.produce']` when Liquid keeps the bracket form for a dotted step name. Dynamic `steps[k]` remains ambiguous and still falls back to every predecessor.
@@ -70,7 +73,7 @@ Overlapping reads of the same output can each hold the document they received un
 
 ### Rendering
 
-`getContext` returns the snapshot. A narrowed render of `steps.<id>` reads that snapshot. A narrowed render of `variables` does too: `prepareContext` drops the variables memo and rebuilds it from the `data.set` outputs in the batch.
+`getContext` returns the snapshot. A narrowed render of `steps.<id>` reads that snapshot. A narrowed render of `variables` does too: `prepareContext` drops the variables memo and rebuilds it from the batch (variable IO docs via the directory on new runs; merged `data.set` outputs on legacy runs).
 
 Inside `foreach`, `while`, `if`, and `retry`, narrowing is skipped and the full snapshot is used.
 
@@ -80,7 +83,10 @@ The background eviction loop, read pins, loop-source pins, deferred release, and
 
 ## What this does not change
 
-`data.set` outputs use the same path as any other output. They are loaded when the node reads `variables`, cached only when they fit, and dropped when the budget is full.
+`data.set` still writes a step output blob (history/UI). On new runs it also writes per-key
+variable IO docs and updates `state.variables`. Legacy variable reads still load those step
+outputs when no directory exists. Variable payloads share the same LRU admit/budget rules as
+other IO.
 
 Older executions that stored a foreach or dynamic-parallel expression without the evaluated `items` list still re-evaluate that expression. New runs store `items` on the loop step's input.
 

@@ -10,7 +10,6 @@ import type { CoreSetup, CoreStart, Logger } from '@kbn/core/server';
 import { EntityPairDataClientBundle } from './entity_pair_data_client_bundle';
 import type { ExecutionsIoClient } from './executions_io/executions_io_data_client';
 import { ExecutionsIoEntityLifecycle } from './executions_io/executions_io_entity_lifecycle';
-import { WorkflowExecutionStorageStoppedError } from './workflow_execution_storage_stopped_error';
 import type {
   DataClient,
   DataClientBundle,
@@ -44,11 +43,7 @@ export class DeferredDataClientBundle implements DataClientBundle {
 
   constructor(private readonly deps: DeferredDataClientBundleDeps) {
     this.source = deps.source;
-    this.io = new ExecutionsIoEntityLifecycle({
-      ...deps,
-      // Reads step input and output still stored on the step document during upgrade.
-      stepExecutionsDataClient: () => this.createStepDataClient(),
-    });
+    this.io = new ExecutionsIoEntityLifecycle(deps);
     this.dataClientBundle = this.createDataClientBundle(deps.source);
     this.ready = this.createReady();
   }
@@ -102,7 +97,7 @@ export class DeferredDataClientBundle implements DataClientBundle {
   /** Stops the active storage, a switch that is still initializing, and the IO client. */
   stop(): Promise<void> {
     this.stopped = true;
-    this.failReady(new WorkflowExecutionStorageStoppedError());
+    this.failReady(new Error('Workflow execution storage has stopped'));
     const pending = this.pendingBundle?.stop() ?? Promise.resolve();
     const current = this.dataClientBundle.stop();
     return Promise.all([pending, current, this.io.stop()]).then(() => undefined);
@@ -224,7 +219,7 @@ export class DeferredDataClientBundle implements DataClientBundle {
     const get = (): Promise<{ client: DataClient<TExecution>; source: ExecutionStorageSource }> => {
       return this.ready.then(() => {
         if (this.stopped) {
-          throw new WorkflowExecutionStorageStoppedError();
+          throw new Error('Workflow execution storage has stopped');
         }
         const source = this.source;
         const client =

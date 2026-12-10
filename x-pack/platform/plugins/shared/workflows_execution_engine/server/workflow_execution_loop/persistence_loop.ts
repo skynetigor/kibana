@@ -21,16 +21,15 @@ const PRESERVED_IO_FAILURE_STATUSES = new Set<ExecutionStatus>([
   ExecutionStatus.SKIPPED,
 ]);
 
-/**
- * Public diagnostic for a failed IO write. Only an HTTP status is copied.
- * Elasticsearch messages can contain rejected document values.
- */
-function ioPersistCause(cause: unknown): { status?: number } {
-  if (typeof cause !== 'object' || cause === null || !('statusCode' in cause)) {
-    return {};
-  }
-  const { statusCode } = cause;
-  return typeof statusCode === 'number' ? { status: statusCode } : {};
+const MAX_IO_PERSIST_CAUSE_LENGTH = 1000;
+
+/** Keeps the thrown failure on the execution error without replacing the stable message. */
+function ioPersistCause(cause: unknown): { type: string; message: string } {
+  const error = cause instanceof Error ? cause : new Error(String(cause));
+  return {
+    type: error.name || 'Error',
+    message: error.message.slice(0, MAX_IO_PERSIST_CAUSE_LENGTH),
+  };
 }
 
 /** Fails the execution and records the cursor error when step payloads could not be stored. */

@@ -245,7 +245,12 @@ export class NodesFactory {
           this.workflowExecutionState
         );
       case 'exit-parallel':
-        return new ExitParallelNodeImpl(this.workflowRuntime);
+        return new ExitParallelNodeImpl(
+          stepExecutionRuntime,
+          this.workflowRuntime,
+          this.workflowExecutionState,
+          this.stepIoService
+        );
       case 'loop-break':
         return new LoopBreakNodeImpl(
           node as LoopBreakNode,

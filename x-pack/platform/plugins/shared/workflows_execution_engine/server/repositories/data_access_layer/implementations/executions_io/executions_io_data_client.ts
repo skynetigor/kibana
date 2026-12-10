@@ -5,26 +5,25 @@
  * 2.0.
  */
 
-import type { EsWorkflowStepExecution } from '@kbn/workflows';
+import type { estypes } from '@elastic/elasticsearch';
+import type { ElasticsearchClient, Logger } from '@kbn/core/server';
 import { type ExecutionIoType, parseExecutionIoId } from '@kbn/workflows/server';
 
+import { EXECUTION_IO_FALLBACK_INDEXES } from './constants';
 import type { EsExecutionIo } from './types';
+import { WORKFLOWS_EXECUTIONS_INDEX } from '../../constants/execution_indexes';
 import type {
   BulkRequestOptions,
   BulkResponse,
   DataClient,
-  ExecutionSourceProjectionField,
   GetExecutionsByIdsOptions,
   GetExecutionsByIdsResponse,
-  StepExecutionsDataClient,
 } from '../../types';
-
-/** Step store used only to read legacy input and output still on the step document. */
-export type StepExecutionIoStore = Pick<StepExecutionsDataClient, 'getByIds'>;
 
 export interface ExecutionsIoDataClientDeps {
   streamClient: Pick<DataClient<EsExecutionIo>, 'getByIds' | 'bulk'>;
-  stepExecutionsDataClient: StepExecutionIoStore;
+  esClient: ElasticsearchClient;
+  logger: Logger;
 }
 
 /** Optional `_source` filter for {@link ExecutionsIoClient.getByIds}. */
@@ -39,21 +38,31 @@ export interface ExecutionsIoClient {
   bulk(request: BulkRequestOptions<EsExecutionIo>): Promise<BulkResponse>;
 }
 
+interface LegacyExecutionIoSource {
+  input?: EsExecutionIo['value'];
+  output?: EsExecutionIo['value'];
+  context?: {
+    inputs?: EsExecutionIo['value'];
+    output?: EsExecutionIo['value'];
+  };
+}
+
 type IoHit = GetExecutionsByIdsResponse<EsExecutionIo>['items'][number];
-type StepIoHit = GetExecutionsByIdsResponse<EsWorkflowStepExecution>['items'][number];
-type StepSourceIncludes = ExecutionSourceProjectionField<EsWorkflowStepExecution>[];
 
 /**
- * Reads step input and output from the executions IO data stream, then from step
- * documents through the step client. Writes go only to the IO data stream via {@link bulk}.
+ * Reads IO from the executions IO data stream via {@link DataStreamDataClient},
+ * then from legacy plain workflow and step indexes. Writes go only to the IO
+ * data stream via {@link bulk}.
  */
 export class ExecutionsIoDataClient implements ExecutionsIoClient {
   private readonly streamClient: Pick<DataClient<EsExecutionIo>, 'getByIds' | 'bulk'>;
-  private readonly stepExecutionsDataClient: StepExecutionIoStore;
+  private readonly esClient: ElasticsearchClient;
+  private readonly logger: Logger;
 
   constructor(deps: ExecutionsIoDataClientDeps) {
     this.streamClient = deps.streamClient;
-    this.stepExecutionsDataClient = deps.stepExecutionsDataClient;
+    this.esClient = deps.esClient;
+    this.logger = deps.logger;
   }
 
   public async getByIds(
@@ -80,8 +89,8 @@ export class ExecutionsIoDataClient implements ExecutionsIoClient {
     }
 
     const sourceIncludes = options?.sourceIncludes?.map(String).filter((field) => field.length > 0);
-    const fromSteps = await this.readStepExecutions(missingIds, sourceIncludes);
-    for (const [id, item] of fromSteps) {
+    const fromLegacy = await this.readPlainIndexes(missingIds, sourceIncludes);
+    for (const [id, item] of fromLegacy) {
       byId.set(id, item);
     }
 
@@ -99,12 +108,11 @@ export class ExecutionsIoDataClient implements ExecutionsIoClient {
   }
 
   /**
-   * Reads input and output from step documents through the step client.
-   * That client follows the configured step store, including its legacy index.
-   * A failed request is thrown. These documents are the only copy of the payload,
-   * so a miss here must not look like an absent input or output.
+   * mget legacy plain workflow and step indexes by execution id.
+   * Each execution is fetched with only the input and output fields that were requested.
+   * A missing index or a failed request leaves those ids unresolved.
    */
-  private async readStepExecutions(
+  private async readPlainIndexes(
     ioIds: string[],
     sourceIncludes?: string[]
   ): Promise<Map<string, IoHit>> {
@@ -124,43 +132,59 @@ export class ExecutionsIoDataClient implements ExecutionsIoClient {
       requestedTypes.set(entry.executionId, types);
     }
 
-    const groups = new Map<string, { executionIds: string[]; includes: StepSourceIncludes }>();
-    for (const [executionId, types] of requestedTypes) {
-      const includes = stepSourceIncludes(types, sourceIncludes);
-      const key = includes.join('\0');
-      const group = groups.get(key);
-      if (group) {
-        group.executionIds.push(executionId);
-      } else {
-        groups.set(key, { executionIds: [executionId], includes });
-      }
+    const lookups = [...requestedTypes.entries()].flatMap(([executionId, types]) =>
+      EXECUTION_IO_FALLBACK_INDEXES.map((index) => ({
+        executionId,
+        index,
+        sourceIncludes: sourceIncludesFor(index, types, sourceIncludes),
+      }))
+    );
+
+    let response: estypes.MgetResponse<LegacyExecutionIoSource>;
+    try {
+      response = await this.esClient.mget<LegacyExecutionIoSource>({
+        docs: lookups.map(({ executionId, index, sourceIncludes: legacyIncludes }) => ({
+          _index: index,
+          _id: executionId,
+          _source: { includes: legacyIncludes },
+        })),
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Failed to read legacy execution IO: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+      return byId;
     }
 
-    const hitsByExecutionId = new Map<string, StepIoHit>();
-    for (const group of groups.values()) {
-      const response = await this.stepExecutionsDataClient.getByIds(group.executionIds, {
-        sourceIncludes: group.includes,
-      });
-      for (const item of response.items) {
-        hitsByExecutionId.set(item.document.id, item);
+    const hitsByExecutionId = new Map<string, FoundMgetDoc<LegacyExecutionIoSource>[]>();
+    response.docs.forEach((doc, index) => {
+      const executionId = lookups[index]?.executionId;
+      if (!executionId || !isFoundMgetDoc(doc)) {
+        return;
       }
-    }
+      const hits = hitsByExecutionId.get(executionId) ?? [];
+      hits.push(doc);
+      hitsByExecutionId.set(executionId, hits);
+    });
 
     for (const entry of parsed) {
-      const hit = hitsByExecutionId.get(entry.executionId);
-      const value = hit?.document[entry.type];
-      if (hit && value !== undefined) {
+      const hit = (hitsByExecutionId.get(entry.executionId) ?? []).find(
+        (doc) => readLegacyIo(doc._index, doc._source, entry.type) !== undefined
+      );
+      if (hit) {
         byId.set(entry.id, {
           document: {
             id: entry.id,
             executionId: entry.executionId,
             type: entry.type,
-            value,
+            value: readLegacyIo(hit._index, hit._source, entry.type),
             '@timestamp': '',
           },
-          index: hit.index,
-          seqNo: hit.seqNo,
-          primaryTerm: hit.primaryTerm,
+          index: hit._index,
+          seqNo: hit._seq_no,
+          primaryTerm: hit._primary_term,
         });
       }
     }
@@ -189,30 +213,60 @@ function normalizeIoHit(item: IoHit): IoHit {
   };
 }
 
-/** `value.*` on an IO document is `input` / `output` on the step document. */
-function stepSourceIncludes(
+const isWorkflowIndex = (index: string): boolean => index.includes(WORKFLOWS_EXECUTIONS_INDEX);
+
+/**
+ * `value.*` on the data stream is `input` / `output` on a legacy step doc and
+ * `context.inputs` / `context.output` on a legacy workflow doc.
+ */
+function sourceIncludesFor(
+  index: string,
   types: Set<ExecutionIoType>,
   sourceIncludes?: string[]
-): StepSourceIncludes {
+): string[] {
+  const workflow = isWorkflowIndex(index);
   const valueFields = (sourceIncludes ?? [])
     .filter((field) => field.startsWith('value.'))
     .map((field) => field.slice('value.'.length))
     .filter((field) => field.length > 0);
-  const includes: StepSourceIncludes = [];
+  const includes: string[] = [];
   if (types.has('input')) {
-    includes.push(...projectionFields('input', valueFields));
+    const base = workflow ? 'context.inputs' : 'input';
+    includes.push(
+      ...(valueFields.length > 0 ? valueFields.map((field) => `${base}.${field}`) : [base])
+    );
   }
   if (types.has('output')) {
-    includes.push(...projectionFields('output', valueFields));
+    const base = workflow ? 'context.output' : 'output';
+    includes.push(
+      ...(valueFields.length > 0 ? valueFields.map((field) => `${base}.${field}`) : [base])
+    );
   }
+  // Variable docs never lived on legacy execution documents.
   return includes;
 }
 
-function projectionFields(base: 'input' | 'output', valueFields: string[]): StepSourceIncludes {
-  if (valueFields.length === 0) {
-    return [base];
+function readLegacyIo(
+  index: string,
+  source: LegacyExecutionIoSource,
+  type: ExecutionIoType
+): EsExecutionIo['value'] | undefined {
+  if (type === 'variable') {
+    return undefined;
   }
-  return valueFields.map(
-    (field) => `${base}.${field}` as ExecutionSourceProjectionField<EsWorkflowStepExecution>
-  );
+  if (isWorkflowIndex(index)) {
+    return type === 'input' ? source.context?.inputs : source.context?.output;
+  }
+  return source[type];
+}
+
+type FoundMgetDoc<TSource> = estypes.GetGetResult<TSource> & {
+  found: true;
+  _source: TSource;
+};
+
+function isFoundMgetDoc<TSource>(
+  doc: estypes.MgetResponseItem<TSource>
+): doc is FoundMgetDoc<TSource> {
+  return 'found' in doc && doc.found === true && doc._source != null && typeof doc._id === 'string';
 }

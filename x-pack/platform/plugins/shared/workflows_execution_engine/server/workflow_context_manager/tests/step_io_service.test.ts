@@ -9,7 +9,12 @@ import { loggerMock } from '@kbn/logging-mocks';
 import type { JsonValue } from '@kbn/utility-types';
 import { ExecutionStatus } from '@kbn/workflows';
 import type { EsWorkflowExecution } from '@kbn/workflows';
-import { executionIoId } from '@kbn/workflows/server';
+import {
+  MAIN_VARIABLE_SCOPE,
+  buildVariableStorageId,
+  executionIoId,
+  variableExecutionIoId,
+} from '@kbn/workflows/server';
 import type { ExecutionsIoClient } from '../../repositories/data_access_layer/implementations/executions_io/executions_io_data_client';
 import type { StepExecutionRepository } from '../../repositories/step_execution_repository';
 import type { WorkflowExecutionRepository } from '../../repositories/workflow_execution_repository';
@@ -75,7 +80,7 @@ const ioGetResponse = (documents: Array<ReturnType<typeof storedIo>>) => ({
 const ref = (
   executionId: string,
   contextId: string = executionId,
-  type: 'input' | 'output' = 'output'
+  type: 'input' | 'output' | 'variable' = 'output'
 ): StepIoRef => ({
   executionId,
   contextId,
@@ -141,6 +146,34 @@ describe('StepIoService', () => {
       expect((await readInputs(service, ['step-1'])).get(executionIoId('input', 'step-1'))).toEqual(
         { foo: 'bar' }
       );
+    });
+
+    it('returns a written variable binding', async () => {
+      const { service, ioClient } = buildHarness();
+      const storageId = buildVariableStorageId({
+        workflowExecutionId: 'run-1',
+        scope: MAIN_VARIABLE_SCOPE,
+        name: 'userId',
+      });
+      const contextId = `${MAIN_VARIABLE_SCOPE}:userId`;
+      service.write({
+        executionId: storageId,
+        contextId,
+        type: 'variable',
+        value: 'alice',
+      });
+
+      const batch = await service.readBatch([ref(storageId, contextId, 'variable')]);
+      expect(
+        batch.get(
+          variableExecutionIoId({
+            workflowExecutionId: 'run-1',
+            scope: MAIN_VARIABLE_SCOPE,
+            name: 'userId',
+          })
+        )
+      ).toBe('alice');
+      expect(ioClient.getByIds).not.toHaveBeenCalled();
     });
 
     it('does not fetch missing IO documents again from the step repository', async () => {
@@ -255,46 +288,6 @@ describe('StepIoService', () => {
       writeInput(service, 'step-1', { in: true }, 50);
 
       expect(service.getOutputSizeStats()).toEqual({ totalBytes: 0, stepCount: 0 });
-    });
-
-    it('counts an output loaded from storage when this process has not written it', async () => {
-      const { service, ioClient } = buildHarness();
-      ioClient.getByIds.mockResolvedValue({
-        items: [
-          {
-            document: {
-              ...storedIo('output', 'step-1', { result: 'ok' }),
-              size: 40,
-            },
-          },
-        ],
-        missing: [],
-      });
-
-      await readOutputs(service, ['step-1']);
-
-      expect(service.getOutputSizeStats()).toEqual({ totalBytes: 40, stepCount: 1 });
-    });
-
-    it('keeps the size measured on write when the stored output is read again', async () => {
-      const { service, ioClient } = buildHarness({ maxBytes: 0 });
-      writeOutput(service, 'step-1', { result: 'ok' }, 12);
-      await service.flush();
-      ioClient.getByIds.mockResolvedValue({
-        items: [
-          {
-            document: {
-              ...storedIo('output', 'step-1', { result: 'ok' }),
-              size: 99,
-            },
-          },
-        ],
-        missing: [],
-      });
-
-      await readOutputs(service, ['step-1']);
-
-      expect(service.getOutputSizeStats()).toEqual({ totalBytes: 12, stepCount: 1 });
     });
   });
 

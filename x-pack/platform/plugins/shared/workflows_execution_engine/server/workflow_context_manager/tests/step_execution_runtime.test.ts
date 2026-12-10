@@ -22,25 +22,22 @@ import type { WorkflowExecutionState } from '../workflow_execution_state';
 /**
  * Builds a `StepIoService` test double that owns its own IO maps — mirrors
  * the production split where state holds metadata only and the service is
- * sovereign over `input` / `output`. Lifecycle writes still go through
- * `state.upsertStep`; the runtime tests assert against those calls directly.
+ * sovereign over `input` / `output` / `variable`. Lifecycle writes still go
+ * through `state.upsertStep`; the runtime tests assert against those calls directly.
  */
 function createPassthroughStepIoService(): StepIoService {
   const inputs = new Map<string, JsonValue>();
   const outputs = new Map<string, JsonValue | null>();
+  const variables = new Map<string, JsonValue | null>();
   const sizes = new Map<string, number>();
-  const write = (args: {
-    executionId: string;
-    contextId: string;
-    type: 'input' | 'output';
-    value: JsonValue | null;
-    sizeBytes?: number;
-  }) => {
+  const write = (args: StepIoWriteArgs) => {
     const { executionId, type, value, sizeBytes } = args;
     if (type === 'input') {
       if (value != null) {
         inputs.set(executionId, value);
       }
+    } else if (type === 'variable') {
+      variables.set(executionId, value);
     } else {
       outputs.set(executionId, value);
       if (sizeBytes !== undefined && Number.isFinite(sizeBytes) && sizeBytes >= 0) {
@@ -61,6 +58,9 @@ function createPassthroughStepIoService(): StepIoService {
         }
         if (type === 'output' && outputs.has(executionId)) {
           values.set(executionIoId(type, executionId), outputs.get(executionId));
+        }
+        if (type === 'variable' && variables.has(executionId)) {
+          values.set(executionIoId(type, executionId), variables.get(executionId));
         }
       }
       return values;

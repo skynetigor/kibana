@@ -5,6 +5,11 @@
  * 2.0.
  */
 
+import {
+  WORKFLOWS_EXECUTIONS_INDEX,
+  WORKFLOWS_STEP_EXECUTIONS_INDEX,
+} from '../../constants/execution_indexes';
+
 export const WORKFLOWS_EXECUTIONS_IO_DATA_STREAM = '.workflows-executions-io-data-stream';
 
 /**
@@ -12,3 +17,9 @@ export const WORKFLOWS_EXECUTIONS_IO_DATA_STREAM = '.workflows-executions-io-dat
  * Compared on startup against `mappings._meta.managed_index_mappings_version` on backing indices.
  */
 export const WORKFLOWS_EXECUTIONS_IO_MANAGED_INDEX_MAPPINGS_VERSION = 1;
+
+/** Plain indexes that may still hold `input` / `output` on the execution document. */
+export const EXECUTION_IO_FALLBACK_INDEXES = [
+  WORKFLOWS_EXECUTIONS_INDEX,
+  WORKFLOWS_STEP_EXECUTIONS_INDEX,
+] as const;

@@ -24,14 +24,14 @@ export interface StepIoRef {
   /** Accessibility id (step + parallel lineage); service composes the LRU key with `type`. */
   contextId: string;
 
-  /** IO type (input, output, or error). */
-  type: 'input' | 'output';
+  /** IO type (input, output, or variable). */
+  type: 'input' | 'output' | 'variable';
 }
 
 export interface StepIoWriteArgs {
   executionId: string;
   contextId: string;
-  type: 'input' | 'output';
+  type: 'input' | 'output' | 'variable';
   value: JsonValue | null;
   sizeBytes?: number;
 }
@@ -77,7 +77,7 @@ const MAX_BULK_BYTES = 80 * 1024 * 1024;
 
 /** Composes the opaque LRU key from IO type and accessibility context id. */
 export const composeStepIoCacheKey = (
-  type: 'input' | 'output' | 'error',
+  type: 'input' | 'output' | 'variable' | 'error',
   contextId: string
 ): string => `${type}:${contextId}`;
 
@@ -99,7 +99,7 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
   private readonly cache: StepIoCache;
   /** Payloads waiting for the executions IO stream. The step record is flushed separately. */
   private pendingIo = new Map<string, EsExecutionIo>();
-  /** Batch currently in `bulk`. Kept for reads until the upsert settles. */
+  /** Batch currently in `bulk`. Kept for reads until the create settles. */
   private inFlightIo = new Map<string, EsExecutionIo>();
   private readonly maxBytes: number;
   private readonly maxEntryBytes: number;
@@ -180,7 +180,6 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
         const doc = docsMap.get(ioId);
         if (doc !== undefined) {
           result.set(ioId, doc.value);
-          this.recordFetchedOutputSize(executionId, doc);
           const size = doc.size ?? safeOutputSize(doc.value) ?? undefined;
           if (this.entryFitsCache(size)) {
             this.cache.set(composeStepIoCacheKey(type, contextId), doc);
@@ -313,19 +312,6 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
 
   // ----- Telemetry ----------------------------------------------------------
 
-  /** Counts an output loaded from storage when this process has not measured it yet. */
-  private recordFetchedOutputSize(executionId: string, doc: EsExecutionIo): void {
-    if (doc.type !== 'output' || this.measuredSizes.has(executionId)) {
-      return;
-    }
-    const measured = doc.size !== undefined && doc.size > 0 ? doc.size : safeOutputSize(doc.value);
-    if (measured === null || !Number.isFinite(measured) || measured < 0) {
-      return;
-    }
-    this.measuredTotalBytes += measured;
-    this.measuredSizes.set(executionId, measured);
-  }
-
   public getOutputSizeStats(): OutputSizeStats {
     return {
       totalBytes: this.measuredTotalBytes,
@@ -371,7 +357,7 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
 const MAX_IO_STORE_FAILURES = 3;
 const MAX_IO_STORE_FAILURE_REASON_LENGTH = 300;
 
-/** Names the store failures so the execution error can keep the original cause. */
+/** Names the create failures so the execution error can keep the original cause. */
 function ioStoreFailureMessage(items: readonly BulkItemResponse[]): string {
   const failures = items.filter((item) => item.error);
   if (failures.length === 0) {

@@ -5,19 +5,85 @@
  * 2.0.
  */
 
+import { executionIoId } from '@kbn/workflows/server';
+import type { ParallelBranchState, ParallelStepState } from './types';
+import type { StepExecutionRuntime } from '../../workflow_context_manager/step_execution_runtime';
+import type { StepIoService } from '../../workflow_context_manager/step_io_service';
 import type { WorkflowExecutionRuntimeManager } from '../../workflow_context_manager/workflow_execution_runtime_manager';
+import type { WorkflowExecutionState } from '../../workflow_context_manager/workflow_execution_state';
+import {
+  variableStepIoRefFromDirectoryId,
+  type WorkflowVariableDirectory,
+} from '../../workflow_context_manager/workflow_variable_directory';
 import type { NodeImplementation } from '../node_implementation';
 
 /**
- * The enter-parallel node owns fan-out, aggregation and the final step result,
- * navigating straight to this exit node once every branch is terminal. The exit
- * node is therefore a no-op cursor marker that simply continues to whatever
- * follows the parallel block.
+ * Runs after enter-parallel finishes the step (aggregate + terminal write) and
+ * navigates here. Owns parallel-v1 join promote of branch-scoped variables onto
+ * main, then advances the cursor past the parallel block.
  */
 export class ExitParallelNodeImpl implements NodeImplementation {
-  constructor(private wfExecutionRuntimeManager: WorkflowExecutionRuntimeManager) {}
+  constructor(
+    private stepExecutionRuntime: StepExecutionRuntime,
+    private wfExecutionRuntimeManager: WorkflowExecutionRuntimeManager,
+    private workflowExecutionState: Pick<WorkflowExecutionState, 'getStepExecution'>,
+    private stepIoService: Pick<StepIoService, 'readBatch'>
+  ) {}
 
-  public run(): void {
+  public async run(): Promise<void> {
+    const state = this.stepExecutionRuntime.getCurrentStepState() as ParallelStepState | undefined;
+    if (state?.branches) {
+      await this.promoteBranchVariablesToMain(state.branches);
+    }
     this.wfExecutionRuntimeManager.navigateToNextNode();
+  }
+
+  /**
+   * Parallel v1 join promote: folds each started branch’s variable directory onto
+   * main (ascending index last-wins) and rewrites values under main-scope IO.
+   */
+  private async promoteBranchVariablesToMain(
+    branches: ReadonlyArray<Pick<ParallelBranchState, 'index' | 'syntheticStepExecutionId'>>
+  ): Promise<void> {
+    type VariableRef = NonNullable<ReturnType<typeof variableStepIoRefFromDirectoryId>>;
+    // name → winning branch IO ref (later branch index overwrites).
+    const winningRefs = new Map<string, VariableRef>();
+
+    for (const branch of [...branches].sort((left, right) => left.index - right.index)) {
+      if (branch.syntheticStepExecutionId) {
+        const directory = (
+          this.workflowExecutionState.getStepExecution(branch.syntheticStepExecutionId)?.state as
+            | { variables?: WorkflowVariableDirectory }
+            | undefined
+        )?.variables;
+        if (directory) {
+          for (const [name, ioId] of Object.entries(directory)) {
+            const ref = variableStepIoRefFromDirectoryId(ioId);
+            if (ref) {
+              winningRefs.set(name, ref);
+            }
+          }
+        }
+      }
+    }
+
+    if (winningRefs.size === 0) {
+      return;
+    }
+
+    const batch = await this.stepIoService.readBatch([...winningRefs.values()]);
+    const promoted: Record<string, unknown> = {};
+    for (const [name, ref] of winningRefs) {
+      const value = batch.get(executionIoId('variable', ref.executionId));
+      if (value !== undefined) {
+        promoted[name] = value;
+      }
+    }
+
+    if (Object.keys(promoted).length === 0) {
+      return;
+    }
+
+    this.wfExecutionRuntimeManager.writeScopedVariables(promoted, []);
   }
 }
