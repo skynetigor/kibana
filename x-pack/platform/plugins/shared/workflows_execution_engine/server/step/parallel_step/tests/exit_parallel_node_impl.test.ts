@@ -1,0 +1,204 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+import type { JsonValue } from '@kbn/utility-types';
+import {
+  buildVariableStorageId,
+  executionIoId,
+  variableExecutionIoId,
+} from '@kbn/workflows/server';
+import type { StepExecutionRuntime } from '../../../workflow_context_manager/step_execution_runtime';
+import type {
+  StepIoRef,
+  StepIoService,
+  StepIoWriteArgs,
+} from '../../../workflow_context_manager/step_io_service';
+import type { WorkflowExecutionRuntimeManager } from '../../../workflow_context_manager/workflow_execution_runtime_manager';
+import type { WorkflowExecutionState } from '../../../workflow_context_manager/workflow_execution_state';
+import { ExitParallelNodeImpl } from '../exit_parallel_node_impl';
+import type { ParallelStepState } from '../types';
+
+function createVariableAwareStepIoService(): StepIoService {
+  const variables = new Map<string, JsonValue | null>();
+  const write = (args: StepIoWriteArgs) => {
+    if (args.type === 'variable') {
+      variables.set(args.executionId, args.value);
+    }
+    return {
+      id: executionIoId(args.type, args.executionId),
+      size: args.sizeBytes,
+    };
+  };
+  return {
+    write: jest.fn(write),
+    readBatch: jest.fn(async (refs: readonly StepIoRef[]) => {
+      const values = new Map<string, unknown>();
+      for (const { executionId, type } of refs) {
+        if (type === 'variable' && variables.has(executionId)) {
+          values.set(executionIoId(type, executionId), variables.get(executionId));
+        }
+      }
+      return values;
+    }),
+    getOutputSizeStats: jest.fn().mockReturnValue({ totalBytes: 0, stepCount: 0 }),
+    flush: jest.fn().mockResolvedValue(undefined),
+  } as unknown as StepIoService;
+}
+
+describe('ExitParallelNodeImpl', () => {
+  const workflowExecutionId = 'testWorkflowExecutionid';
+  const branchScope = (index: number) => `enterParallel_fanOut:${index}`;
+
+  let stepRuntime: jest.Mocked<Pick<StepExecutionRuntime, 'getCurrentStepState'>>;
+  let workflowRuntime: jest.Mocked<
+    Pick<WorkflowExecutionRuntimeManager, 'navigateToNextNode' | 'writeScopedVariables'>
+  >;
+  let workflowExecutionState: jest.Mocked<Pick<WorkflowExecutionState, 'getStepExecution'>>;
+  let stepIoService: StepIoService;
+  let underTest: ExitParallelNodeImpl;
+
+  beforeEach(() => {
+    stepRuntime = {
+      getCurrentStepState: jest.fn(),
+    };
+    workflowRuntime = {
+      navigateToNextNode: jest.fn(),
+      writeScopedVariables: jest.fn(),
+    };
+    workflowExecutionState = {
+      getStepExecution: jest.fn(),
+    };
+    stepIoService = createVariableAwareStepIoService();
+    underTest = new ExitParallelNodeImpl(
+      stepRuntime as unknown as StepExecutionRuntime,
+      workflowRuntime as unknown as WorkflowExecutionRuntimeManager,
+      workflowExecutionState,
+      stepIoService
+    );
+  });
+
+  it('skips promote when parallel state is missing and still advances', async () => {
+    stepRuntime.getCurrentStepState.mockReturnValue(undefined);
+
+    await underTest.run();
+
+    expect(workflowRuntime.writeScopedVariables).not.toHaveBeenCalled();
+    expect(workflowRuntime.navigateToNextNode).toHaveBeenCalledTimes(1);
+  });
+
+  it('is a no-op promote when branches lack synthetics or directories', async () => {
+    stepRuntime.getCurrentStepState.mockReturnValue({
+      total: 2,
+      startedAt: 1,
+      static: false,
+      branches: [
+        { index: 0, status: 'skipped', started: false },
+        { index: 1, status: 'completed', started: true, syntheticStepExecutionId: 'empty-synth' },
+      ],
+    } as ParallelStepState);
+    workflowExecutionState.getStepExecution.mockReturnValue({
+      id: 'empty-synth',
+      stepId: 'branch-0',
+      state: {},
+    } as ReturnType<WorkflowExecutionState['getStepExecution']>);
+
+    await underTest.run();
+
+    expect(workflowRuntime.writeScopedVariables).not.toHaveBeenCalled();
+    expect(stepIoService.readBatch).not.toHaveBeenCalled();
+    expect(workflowRuntime.navigateToNextNode).toHaveBeenCalledTimes(1);
+  });
+
+  it('promotes last-wins by ascending branch index onto main scope', async () => {
+    const scope0 = branchScope(0);
+    const scope1 = branchScope(1);
+    const who0 = variableExecutionIoId({
+      workflowExecutionId,
+      scope: scope0,
+      name: 'who',
+    });
+    const who1 = variableExecutionIoId({
+      workflowExecutionId,
+      scope: scope1,
+      name: 'who',
+    });
+    const only0 = variableExecutionIoId({
+      workflowExecutionId,
+      scope: scope0,
+      name: 'onlyA',
+    });
+
+    stepIoService.write({
+      executionId: buildVariableStorageId({
+        workflowExecutionId,
+        scope: scope0,
+        name: 'who',
+      }),
+      contextId: `${scope0}:who`,
+      type: 'variable',
+      value: 'A',
+    });
+    stepIoService.write({
+      executionId: buildVariableStorageId({
+        workflowExecutionId,
+        scope: scope0,
+        name: 'onlyA',
+      }),
+      contextId: `${scope0}:onlyA`,
+      type: 'variable',
+      value: true,
+    });
+    stepIoService.write({
+      executionId: buildVariableStorageId({
+        workflowExecutionId,
+        scope: scope1,
+        name: 'who',
+      }),
+      contextId: `${scope1}:who`,
+      type: 'variable',
+      value: 'B',
+    });
+
+    stepRuntime.getCurrentStepState.mockReturnValue({
+      total: 3,
+      startedAt: 1,
+      static: false,
+      branches: [
+        { index: 1, status: 'completed', started: true, syntheticStepExecutionId: 'synth-1' },
+        { index: 0, status: 'completed', started: true, syntheticStepExecutionId: 'synth-0' },
+        { index: 2, status: 'skipped', started: false },
+      ],
+    } as ParallelStepState);
+
+    workflowExecutionState.getStepExecution.mockImplementation((id: string) => {
+      if (id === 'synth-0') {
+        return {
+          id,
+          stepId: 'branch-0',
+          state: { variables: { who: who0, onlyA: only0 } },
+        } as ReturnType<WorkflowExecutionState['getStepExecution']>;
+      }
+      if (id === 'synth-1') {
+        return {
+          id,
+          stepId: 'branch-1',
+          state: { variables: { who: who1 } },
+        } as ReturnType<WorkflowExecutionState['getStepExecution']>;
+      }
+      return undefined;
+    });
+
+    await underTest.run();
+
+    // Index 1 wins for `who`; onlyA comes only from branch 0.
+    expect(workflowRuntime.writeScopedVariables).toHaveBeenCalledWith(
+      { who: 'B', onlyA: true },
+      []
+    );
+    expect(workflowRuntime.navigateToNextNode).toHaveBeenCalledTimes(1);
+  });
+});

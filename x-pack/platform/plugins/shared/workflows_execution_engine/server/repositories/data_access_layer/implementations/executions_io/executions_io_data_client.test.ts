@@ -8,420 +8,177 @@
 import { elasticsearchServiceMock } from '@kbn/core/server/mocks';
 import { loggerMock } from '@kbn/logging-mocks';
 
-import { WORKFLOWS_EXECUTIONS_IO_DATA_STREAM } from './constants';
-import { ExecutionsIoDataClient, type StepExecutionIoStore } from './executions_io_data_client';
-import type { DataStreamMetadataManager } from '../data_stream/data_stream_metadata_manager';
-
-const NEWER_INDEX = '.ds-workflows-executions-io-000002';
-const OLDER_INDEX = '.ds-workflows-executions-io-000001';
+import { ExecutionsIoDataClient } from './executions_io_data_client';
+import type { EsExecutionIo } from './types';
+import { WORKFLOWS_STEP_EXECUTIONS_INDEX } from '../../constants/execution_indexes';
+import type { DataClient, GetExecutionsByIdsResponse } from '../../types';
 
 describe('ExecutionsIoDataClient', () => {
   const logger = loggerMock.create();
+  let streamClient: { getByIds: jest.Mock; bulk: jest.Mock };
   let esClient: ReturnType<typeof elasticsearchServiceMock.createElasticsearchClient>;
-  let stepExecutionsDataClient: { getByIds: jest.Mock };
   let client: ExecutionsIoDataClient;
 
   beforeEach(() => {
     logger.warn.mockClear();
-    esClient = elasticsearchServiceMock.createElasticsearchClient();
-    stepExecutionsDataClient = {
+    streamClient = {
       getByIds: jest.fn(async (ids: string[]) => ({ items: [], missing: ids })),
+      bulk: jest.fn().mockResolvedValue({ items: [], errors: false }),
     };
-    const metadataManager = {
-      getMeta: () => ({
-        retentionTime: undefined,
-        backingIndexes: [OLDER_INDEX, NEWER_INDEX],
-        writableIndex: NEWER_INDEX,
-      }),
-    } as unknown as DataStreamMetadataManager;
+    esClient = elasticsearchServiceMock.createElasticsearchClient();
     client = new ExecutionsIoDataClient({
+      streamClient: streamClient as unknown as Pick<DataClient<EsExecutionIo>, 'getByIds' | 'bulk'>,
       esClient,
-      metadataManager,
       logger,
-      stepExecutionsDataClient: stepExecutionsDataClient as unknown as StepExecutionIoStore,
     });
-    esClient.search.mockResolvedValue({ hits: { hits: [] } } as never);
-    esClient.mget.mockImplementation((params) =>
-      Promise.resolve({
-        docs: (params?.docs ?? []).map((doc) => ({
-          _index: doc._index ?? '',
-          _id: doc._id ?? '',
-          found: false as const,
-        })),
-      })
-    );
   });
 
-  it('returns an empty result without reading Elasticsearch', async () => {
+  it('returns an empty result without reading the stream or legacy indexes', async () => {
     await expect(client.getByIds([])).resolves.toEqual({ items: [], missing: [] });
+    expect(streamClient.getByIds).not.toHaveBeenCalled();
     expect(esClient.mget).not.toHaveBeenCalled();
-    expect(stepExecutionsDataClient.getByIds).not.toHaveBeenCalled();
   });
 
-  it('reads the newer backing index first and defaults a missing size to 0', async () => {
-    esClient.mget.mockResolvedValue({
-      docs: [
+  it('returns stream hits and normalizes missing size and executionId', async () => {
+    streamClient.getByIds.mockResolvedValue({
+      items: [
         {
-          _index: NEWER_INDEX,
-          _id: 'input:step-1',
-          found: true,
-          _source: {
+          document: {
             id: 'input:step-1',
             type: 'input',
             value: { a: 1 },
             '@timestamp': '2026-01-01T00:00:00.000Z',
-          },
-          _seq_no: 3,
-          _primary_term: 1,
-        },
-        {
-          _index: OLDER_INDEX,
-          _id: 'input:step-1',
-          found: true,
-          _source: {
-            id: 'input:step-1',
-            type: 'input',
-            value: { stale: true },
-            size: 9,
-            '@timestamp': '2025-01-01T00:00:00.000Z',
-          },
+          } as EsExecutionIo,
+          index: '.ds-io-000002',
+          seqNo: 3,
+          primaryTerm: 1,
         },
       ],
-    } as never);
+      missing: [],
+    } satisfies GetExecutionsByIdsResponse<EsExecutionIo>);
 
     const result = await client.getByIds(['input:step-1']);
 
-    expect(esClient.mget).toHaveBeenCalledTimes(1);
-    expect(esClient.search).not.toHaveBeenCalled();
-    expect(stepExecutionsDataClient.getByIds).not.toHaveBeenCalled();
-    expect(esClient.mget).toHaveBeenCalledWith({
-      docs: [
-        { _index: NEWER_INDEX, _id: 'input:step-1' },
-        { _index: OLDER_INDEX, _id: 'input:step-1' },
-      ],
-    });
+    expect(streamClient.getByIds).toHaveBeenCalledWith(['input:step-1'], undefined);
+    expect(esClient.mget).not.toHaveBeenCalled();
     expect(result.missing).toEqual([]);
-    expect(result.items).toEqual([
-      {
-        document: {
-          id: 'input:step-1',
-          executionId: 'step-1',
-          type: 'input',
-          value: { a: 1 },
-          size: 0,
-          '@timestamp': '2026-01-01T00:00:00.000Z',
-        },
-        index: NEWER_INDEX,
-        seqNo: 3,
-        primaryTerm: 1,
-      },
-    ]);
+    expect(result.items[0]?.document).toEqual({
+      id: 'input:step-1',
+      executionId: 'step-1',
+      type: 'input',
+      value: { a: 1 },
+      size: 0,
+      '@timestamp': '2026-01-01T00:00:00.000Z',
+    });
   });
 
-  it('searches the IO data stream when the recent backing indexes miss', async () => {
+  it('reads from plain step indexes when the stream misses', async () => {
+    streamClient.getByIds.mockResolvedValue({
+      items: [],
+      missing: ['output:step-1'],
+    });
     esClient.mget.mockResolvedValue({
       docs: [
-        { _index: NEWER_INDEX, _id: 'output:step-1', found: false },
-        { _index: OLDER_INDEX, _id: 'output:step-1', found: false },
+        { _index: '.workflows-executions', _id: 'step-1', found: false },
+        {
+          _index: WORKFLOWS_STEP_EXECUTIONS_INDEX,
+          _id: 'step-1',
+          found: true,
+          _source: { output: { b: 2 } },
+          _seq_no: 7,
+          _primary_term: 1,
+        },
       ],
-    } as never);
-    esClient.search.mockResolvedValue({
-      hits: {
-        hits: [
-          {
-            _index: '.ds-workflows-executions-io-000000',
-            _id: 'output:step-1',
-            _seq_no: 8,
-            _primary_term: 1,
-            _source: {
-              id: 'output:step-1',
-              executionId: 'step-1',
-              type: 'output',
-              value: { result: 1 },
-              '@timestamp': '2026-01-02T00:00:00.000Z',
-            },
-          },
-        ],
-      },
     } as never);
 
     const result = await client.getByIds(['output:step-1']);
 
-    expect(esClient.search).toHaveBeenCalledWith({
-      index: WORKFLOWS_EXECUTIONS_IO_DATA_STREAM,
-      ignore_unavailable: true,
-      size: 1,
-      seq_no_primary_term: true,
-      query: { ids: { values: ['output:step-1'] } },
-    });
-    expect(esClient.mget).toHaveBeenCalledTimes(1);
-    expect(stepExecutionsDataClient.getByIds).not.toHaveBeenCalled();
+    expect(esClient.mget).toHaveBeenCalled();
     expect(result.missing).toEqual([]);
-    expect(result.items).toEqual([
-      {
-        document: {
-          id: 'output:step-1',
-          executionId: 'step-1',
-          type: 'output',
-          value: { result: 1 },
-          size: 0,
-          '@timestamp': '2026-01-02T00:00:00.000Z',
-        },
-        index: '.ds-workflows-executions-io-000000',
-        seqNo: 8,
-        primaryTerm: 1,
-      },
-    ]);
+    expect(result.items[0]?.document).toEqual({
+      id: 'output:step-1',
+      executionId: 'step-1',
+      type: 'output',
+      value: { b: 2 },
+      '@timestamp': '',
+    });
   });
 
-  it('reads input and output from the step client when the backing indexes miss', async () => {
-    const stepDataStream = '.ds-.workflows-step-executions-data-stream-2026.12.07-000001';
-    esClient.mget.mockResolvedValueOnce({
-      docs: [
-        { _index: NEWER_INDEX, _id: 'input:step-1', found: false },
-        { _index: OLDER_INDEX, _id: 'input:step-1', found: false },
-        { _index: NEWER_INDEX, _id: 'output:step-1', found: false },
-        { _index: OLDER_INDEX, _id: 'output:step-1', found: false },
-        { _index: NEWER_INDEX, _id: 'output:run-1', found: false },
-        { _index: OLDER_INDEX, _id: 'output:run-1', found: false },
-      ],
-    } as never);
-    stepExecutionsDataClient.getByIds.mockImplementation(async (ids: string[]) => ({
-      items: ids.includes('step-1')
-        ? [
-            {
-              document: { id: 'step-1', input: { a: 1 }, output: { b: 2 } },
-              index: stepDataStream,
-              seqNo: 7,
-              primaryTerm: 1,
-            },
-          ]
-        : [],
-      missing: ids.filter((id) => id !== 'step-1'),
-    }));
-
-    const result = await client.getByIds(['input:step-1', 'output:step-1', 'output:run-1']);
-
-    expect(stepExecutionsDataClient.getByIds).toHaveBeenNthCalledWith(1, ['step-1'], {
-      sourceIncludes: ['input', 'output'],
+  it('does not read variable payloads from legacy indexes', async () => {
+    streamClient.getByIds.mockResolvedValue({
+      items: [],
+      missing: ['variable:run-1:main:foo'],
     });
-    expect(stepExecutionsDataClient.getByIds).toHaveBeenNthCalledWith(2, ['run-1'], {
-      sourceIncludes: ['output'],
-    });
-    expect(esClient.mget).toHaveBeenCalledTimes(1);
-    expect(result.missing).toEqual(['output:run-1']);
-    expect(result.items).toEqual([
-      {
-        document: {
-          id: 'input:step-1',
-          executionId: 'step-1',
-          type: 'input',
-          value: { a: 1 },
-          '@timestamp': '',
-        },
-        index: stepDataStream,
-        seqNo: 7,
-        primaryTerm: 1,
-      },
-      {
-        document: {
-          id: 'output:step-1',
-          executionId: 'step-1',
-          type: 'output',
-          value: { b: 2 },
-          '@timestamp': '',
-        },
-        index: stepDataStream,
-        seqNo: 7,
-        primaryTerm: 1,
-      },
-    ]);
-  });
-
-  it('reads only value.reasoning from the data stream and the step output', async () => {
     esClient.mget.mockResolvedValue({
       docs: [
-        { _index: NEWER_INDEX, _id: 'output:step-1', found: false },
-        { _index: OLDER_INDEX, _id: 'output:step-1', found: false },
+        { _index: '.workflows-executions', _id: 'run-1:main:foo', found: false },
+        {
+          _index: WORKFLOWS_STEP_EXECUTIONS_INDEX,
+          _id: 'run-1:main:foo',
+          found: true,
+          _source: { output: { shouldNotUse: true } },
+        },
       ],
     } as never);
-    stepExecutionsDataClient.getByIds.mockResolvedValue({
-      items: [
-        {
-          document: { id: 'step-1', output: { reasoning: { summary: 'why' } } },
-          index: '.workflows-step-executions',
-          seqNo: 4,
-          primaryTerm: 2,
-        },
-      ],
-      missing: [],
-    });
 
-    const result = await client.getByIds(['output:step-1'], {
-      sourceIncludes: ['value.reasoning'],
-    });
-
-    expect(esClient.mget).toHaveBeenCalledTimes(1);
-    expect(esClient.mget).toHaveBeenCalledWith({
-      docs: [
-        {
-          _index: NEWER_INDEX,
-          _id: 'output:step-1',
-          _source: { includes: ['value.reasoning'] },
-        },
-        {
-          _index: OLDER_INDEX,
-          _id: 'output:step-1',
-          _source: { includes: ['value.reasoning'] },
-        },
-      ],
-    });
-    expect(esClient.search).toHaveBeenCalledWith({
-      index: WORKFLOWS_EXECUTIONS_IO_DATA_STREAM,
-      ignore_unavailable: true,
-      size: 1,
-      seq_no_primary_term: true,
-      _source: { includes: ['value.reasoning'] },
-      query: { ids: { values: ['output:step-1'] } },
-    });
-    expect(stepExecutionsDataClient.getByIds).toHaveBeenCalledWith(['step-1'], {
-      sourceIncludes: ['output.reasoning'],
-    });
-    expect(result.items[0]?.document.value).toEqual({ reasoning: { summary: 'why' } });
+    const result = await client.getByIds(['variable:run-1:main:foo']);
+    expect(result.items).toEqual([]);
+    expect(result.missing).toEqual(['variable:run-1:main:foo']);
   });
 
-  it('throws when the step client fails to read a payload', async () => {
-    esClient.mget.mockResolvedValueOnce({
-      docs: [
+  it('keeps stream hits when the plain-index read fails', async () => {
+    streamClient.getByIds.mockResolvedValue({
+      items: [
         {
-          _index: NEWER_INDEX,
-          _id: 'input:step-1',
-          found: true,
-          _source: {
+          document: {
+            id: 'input:step-1',
+            executionId: 'step-1',
             type: 'input',
             value: { a: 1 },
             size: 4,
             '@timestamp': '2026-01-01T00:00:00.000Z',
           },
+          index: '.ds-io-000002',
         },
-        { _index: OLDER_INDEX, _id: 'input:step-1', found: false },
-        { _index: NEWER_INDEX, _id: 'output:step-2', found: false },
-        { _index: OLDER_INDEX, _id: 'output:step-2', found: false },
       ],
-    } as never);
-    stepExecutionsDataClient.getByIds.mockRejectedValue(new Error('step store unavailable'));
-
-    await expect(client.getByIds(['input:step-1', 'output:step-2'])).rejects.toThrow(
-      'step store unavailable'
-    );
-    expect(logger.warn).not.toHaveBeenCalled();
-  });
-
-  it('returns an empty bulk response without writing', async () => {
-    await expect(client.bulkCreate({ documents: [] })).resolves.toEqual({
-      items: [],
-      errors: false,
+      missing: ['output:step-2'],
     });
-    expect(esClient.bulk).not.toHaveBeenCalled();
+    esClient.mget.mockRejectedValue(new Error('index unavailable'));
+
+    const result = await client.getByIds(['input:step-1', 'output:step-2']);
+    expect(result.items).toHaveLength(1);
+    expect(result.missing).toEqual(['output:step-2']);
+    expect(logger.warn).toHaveBeenCalledWith(
+      'Failed to read legacy execution IO: index unavailable'
+    );
   });
 
-  it('creates documents on the IO data stream and skips the step client', async () => {
-    esClient.bulk.mockResolvedValue({
-      errors: false,
+  it('delegates bulk to the stream client', async () => {
+    const request = {
+      refresh: 'wait_for' as const,
       items: [
         {
-          create: {
-            _id: 'input:step-1',
-            _index: NEWER_INDEX,
-            result: 'created',
+          operation: 'upsert' as const,
+          document: {
+            id: 'input:step-1',
+            executionId: 'step-1',
+            type: 'input' as const,
+            value: { a: 1 },
+            size: 8,
+            '@timestamp': '2026-01-01T00:00:00.000Z',
           },
         },
       ],
-    } as never);
-
-    const result = await client.bulkCreate({
-      refresh: 'wait_for',
-      documents: [{ executionId: 'step-1', type: 'input', value: { a: 1 }, size: 8 }],
+    };
+    streamClient.bulk.mockResolvedValue({
+      errors: false,
+      items: [{ id: 'input:step-1', index: '.ds-io-000002', result: 'created' }],
     });
 
-    expect(stepExecutionsDataClient.getByIds).not.toHaveBeenCalled();
-    expect(esClient.bulk).toHaveBeenCalledTimes(1);
-    expect(esClient.bulk).toHaveBeenCalledWith(
-      expect.objectContaining({
-        refresh: 'wait_for',
-        operations: [
-          {
-            create: {
-              _index: WORKFLOWS_EXECUTIONS_IO_DATA_STREAM,
-              _id: 'input:step-1',
-            },
-          },
-          expect.objectContaining({
-            id: 'input:step-1',
-            executionId: 'step-1',
-            type: 'input',
-            value: { a: 1 },
-            size: 8,
-          }),
-        ],
-      })
-    );
-    expect(result.errors).toBe(false);
-    expect(result.items.map((item) => item.id)).toEqual(['input:step-1']);
-  });
-
-  it('replaces the stored value when the create conflicts', async () => {
-    esClient.bulk
-      .mockResolvedValueOnce({
-        errors: true,
-        items: [
-          {
-            create: {
-              _id: 'input:step-1',
-              _index: NEWER_INDEX,
-              error: { type: 'version_conflict_engine_exception', reason: 'exists' },
-            },
-          },
-        ],
-      } as never)
-      .mockResolvedValueOnce({
-        errors: false,
-        items: [
-          {
-            update: {
-              _id: 'input:step-1',
-              _index: NEWER_INDEX,
-              result: 'updated',
-            },
-          },
-        ],
-      } as never);
-
-    const result = await client.bulkCreate({
-      documents: [{ executionId: 'step-1', type: 'input', value: { a: 3 }, size: 8 }],
+    await expect(client.bulk(request)).resolves.toEqual({
+      errors: false,
+      items: [{ id: 'input:step-1', index: '.ds-io-000002', result: 'created' }],
     });
-
-    expect(esClient.bulk).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({
-        operations: [
-          {
-            update: {
-              _index: NEWER_INDEX,
-              _id: 'input:step-1',
-              retry_on_conflict: 3,
-            },
-          },
-          {
-            script: {
-              source: 'ctx._source.value = params.value; ctx._source.size = params.size;',
-              params: { value: { a: 3 }, size: 8 },
-            },
-          },
-        ],
-      })
-    );
-    expect(result.errors).toBe(false);
-    expect(result.items[0]?.result).toBe('updated');
+    expect(streamClient.bulk).toHaveBeenCalledWith(request);
   });
 });

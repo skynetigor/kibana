@@ -24,16 +24,21 @@ export interface StepIoRef {
   /** Accessibility id (step + parallel lineage); service composes the LRU key with `type`. */
   contextId: string;
 
-  /** IO type (input, output, or error). */
-  type: 'input' | 'output';
+  /** IO type (input, output, or variable). */
+  type: 'input' | 'output' | 'variable';
 }
 
 export interface StepIoWriteArgs {
   executionId: string;
   contextId: string;
-  type: 'input' | 'output';
+  type: 'input' | 'output' | 'variable';
   value: JsonValue | null;
   sizeBytes?: number;
+  /**
+   * Keep this output after flush. `data.set` outputs stay resident: every later
+   * `variables` read needs them, and the cache key does not include the foreach iteration.
+   */
+  keep?: boolean;
 }
 
 export interface StepIoServiceInit {
@@ -68,7 +73,7 @@ export interface StepIoWriter extends StepIoReader {
  */
 export interface StepIoLifecycle {
   getOutputSizeStats(): OutputSizeStats;
-  /** Writes every queued payload to the executions IO stream. Throws when a create fails. */
+  /** Writes every queued payload to the executions IO stream. Throws when an upsert fails. */
   flush(): Promise<void>;
 }
 
@@ -77,7 +82,7 @@ const MAX_BULK_BYTES = 80 * 1024 * 1024;
 
 /** Composes the opaque LRU key from IO type and accessibility context id. */
 export const composeStepIoCacheKey = (
-  type: 'input' | 'output' | 'error',
+  type: 'input' | 'output' | 'variable' | 'error',
   contextId: string
 ): string => `${type}:${contextId}`;
 
@@ -99,8 +104,12 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
   private readonly cache: StepIoCache;
   /** Payloads waiting for the executions IO stream. The step record is flushed separately. */
   private pendingIo = new Map<string, EsExecutionIo>();
-  /** Batch currently in `bulkCreate`. Kept for reads until the create settles. */
+  /** Batch currently in `bulk`. Kept for reads until the create settles. */
   private inFlightIo = new Map<string, EsExecutionIo>();
+  /** Output ids that stay readable after a successful flush (`data.set`). */
+  private keepAfterFlush = new Set<string>();
+  /** `data.set` outputs that survived flush, keyed by executions IO id. */
+  private keptOutputs = new Map<string, EsExecutionIo>();
   private readonly maxBytes: number;
   private readonly maxEntryBytes: number;
   private readonly logger: Logger;
@@ -135,12 +144,14 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
 
     const result = new Map<string, StepIoBatchValue>();
     const missing: StepIoRef[] = [];
-    // Live before cache so an unflushed write wins over a stamped LRU entry.
+    // Pending write, then a data.set output kept after flush, then the LRU.
+    // An unflushed write wins over both.
     for (const { executionId, contextId, type } of uniqueRefs) {
       const ioId = executionIoId(type, executionId);
       const live = this.liveIo(ioId);
-      if (live !== undefined) {
-        result.set(ioId, live.value);
+      const kept = live ?? this.keptOutputs.get(ioId);
+      if (kept !== undefined) {
+        result.set(ioId, kept.value);
       } else {
         const cached = this.cache.get(composeStepIoCacheKey(type, contextId));
         if (cached !== undefined && cached.executionId === executionId) {
@@ -180,7 +191,6 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
         const doc = docsMap.get(ioId);
         if (doc !== undefined) {
           result.set(ioId, doc.value);
-          this.recordFetchedOutputSize(executionId, doc);
           const size = doc.size ?? safeOutputSize(doc.value) ?? undefined;
           if (this.entryFitsCache(size)) {
             this.cache.set(composeStepIoCacheKey(type, contextId), doc);
@@ -194,9 +204,9 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
   // ----- IO writes ----------------------------------------------------------
 
   /**
-   * Creates every queued input and output document on the executions IO stream,
-   * including documents written while a create is in flight. Each create stays
-   * within 80MB unless a single document is larger. A failed create is not
+   * Upserts every queued input and output document on the executions IO stream,
+   * including documents written while a flush is in flight. Each bulk stays
+   * within 80MB unless a single document is larger. A failed upsert is not
    * attempted again: the IO client retries transient errors, and any error
    * that remains fails the execution.
    */
@@ -205,13 +215,16 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
       const batch = this.takeFlushBatch();
 
       try {
-        const response = await this.ioClient.bulkCreate({
-          documents: batch,
+        const response = await this.ioClient.bulk({
+          items: batch.map((document) => ({
+            operation: 'upsert' as const,
+            document,
+          })),
         });
         if (response.errors) {
           throw new Error(ioStoreFailureMessage(response.items));
         }
-        this.clearInFlight(batch);
+        this.clearInFlight(batch, true);
       } catch (err) {
         // Drop the failed batch so a later flush does not send it again.
         // A newer write of the same id, and documents not in this batch, stay queued.
@@ -223,7 +236,7 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
     }
   }
 
-  /** Moves the next create budget from `pendingIo` into `inFlightIo`. */
+  /** Moves the next upsert budget from `pendingIo` into `inFlightIo`. */
   private takeFlushBatch(): EsExecutionIo[] {
     const batch: EsExecutionIo[] = [];
     let batchBytes = 0;
@@ -245,20 +258,30 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
     return batch;
   }
 
-  private clearInFlight(entries: readonly EsExecutionIo[]): void {
+  private clearInFlight(entries: readonly EsExecutionIo[], keepDataSetOutputs = false): void {
     for (const entry of entries) {
       if (this.inFlightIo.get(entry.id) === entry) {
         this.inFlightIo.delete(entry.id);
+        if (keepDataSetOutputs && this.keepAfterFlush.has(entry.id)) {
+          this.keptOutputs.set(entry.id, entry);
+        }
       }
     }
   }
 
-  /** Unflushed write first, then the document currently in `bulkCreate`. */
+  /** Unflushed write first, then the document currently in `bulk`. */
   private liveIo(ioId: string): EsExecutionIo | undefined {
     return this.pendingIo.get(ioId) ?? this.inFlightIo.get(ioId);
   }
 
-  public write({ executionId, contextId, type, value, sizeBytes }: StepIoWriteArgs): EsExecutionIo {
+  public write({
+    executionId,
+    contextId,
+    type,
+    value,
+    sizeBytes,
+    keep,
+  }: StepIoWriteArgs): EsExecutionIo {
     const measuredBytes =
       sizeBytes !== undefined && Number.isFinite(sizeBytes) && sizeBytes >= 0
         ? sizeBytes
@@ -273,6 +296,9 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
       '@timestamp': new Date().toISOString(),
     };
     this.pendingIo.set(ioEntry.id, ioEntry);
+    if (keep && type === 'output') {
+      this.keepAfterFlush.add(ioEntry.id);
+    }
     if (type === 'output' && measuredBytes !== undefined) {
       this.measuredTotalBytes += measuredBytes - (this.measuredSizes.get(executionId) ?? 0);
       this.measuredSizes.set(executionId, measuredBytes);
@@ -309,19 +335,6 @@ export class StepIoService implements StepIoWriter, StepIoLifecycle {
   }
 
   // ----- Telemetry ----------------------------------------------------------
-
-  /** Counts an output loaded from storage when this process has not measured it yet. */
-  private recordFetchedOutputSize(executionId: string, doc: EsExecutionIo): void {
-    if (doc.type !== 'output' || this.measuredSizes.has(executionId)) {
-      return;
-    }
-    const measured = doc.size !== undefined && doc.size > 0 ? doc.size : safeOutputSize(doc.value);
-    if (measured === null || !Number.isFinite(measured) || measured < 0) {
-      return;
-    }
-    this.measuredTotalBytes += measured;
-    this.measuredSizes.set(executionId, measured);
-  }
 
   public getOutputSizeStats(): OutputSizeStats {
     return {
